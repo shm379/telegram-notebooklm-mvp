@@ -147,8 +147,18 @@ class LiveHit:
             out["context"] = list(self.context)
         return out
 
-    def to_search_result(self) -> SearchResult:
+    def to_search_result(self, *, with_context: bool = False) -> SearchResult:
+        """The hit in the shape indexed results have, so answer generation and citations are shared.
+
+        ``with_context`` appends the neighbouring messages to the text. A model
+        asked "did they buy the house?" needs the reply, not only the question
+        that matched.
+        """
         channel_url = f"https://t.me/{self.source_username}" if self.source_username else f"telegram://chat/{self.chat_id}"
+        text = self.text
+        if with_context and self.context:
+            nearby = "\n".join(f"{c.get('sender') or '?'}: {c['text']}" for c in self.context)
+            text = f"{text}\n(nearby messages)\n{nearby}"
         return SearchResult(
             score=self.score,
             channel_title=self.source_title,
@@ -156,7 +166,7 @@ class LiveHit:
             message_url=self.url,
             media_kind=self.media_kind or "text",
             file_name=None,
-            chunk_text=self.text,
+            chunk_text=text,
             caption=None,
         )
 

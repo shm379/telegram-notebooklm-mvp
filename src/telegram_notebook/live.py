@@ -108,6 +108,26 @@ class LiveNotebook:
     def remove_source(self, *, owner_id: int, chat_id: int) -> bool:
         return self.repository.remove_live_source(owner_id=owner_id, chat_id=chat_id)
 
+    def match_source(self, *, owner_id: int, name: str) -> SourceInfo | None:
+        """Find a live source by any name a person would use for it, without asking Telegram.
+
+        Removing a source must work for a chat the account can no longer open,
+        which is exactly when resolving its name would fail.
+        """
+        key = (name or "").strip().lower()
+        if not key:
+            return None
+        for source in self.list_sources(owner_id=owner_id):
+            names = {source.ref.lower(), str(source.chat_id), str(source.bare_id), (source.title or "").lower()}
+            if source.username:
+                username = source.username.lower()
+                names |= {username, f"@{username}", f"t.me/{username}", f"https://t.me/{username}"}
+            if source.peer_type == "self":
+                names |= {"me", "self", "saved", "saved messages"}
+            if key in names:
+                return source
+        return None
+
     def _searchable_sources(self, owner_id: int) -> list[SourceInfo]:
         """The owner's live sources, minus chats that are also indexed.
 

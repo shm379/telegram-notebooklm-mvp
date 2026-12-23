@@ -15,7 +15,6 @@ nothing to keep; indexing is opt-in for chats that need semantic search.
 """
 import asyncio
 import contextlib
-import dataclasses
 import logging
 import os
 import re
@@ -389,28 +388,6 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
                         "url": r.message_url, "text": _clip(r.chunk_text, limit)})
         return out
 
-    def as_search_result(hit):
-        """A live hit in the shape the server LLM prompt expects, with its conversation attached."""
-        result = hit.to_search_result()
-        if not hit.context:
-            return result
-        nearby = "\n".join(f"{c.get('sender') or '?'}: {c['text']}" for c in hit.context)
-        return dataclasses.replace(result, chunk_text=f"{hit.text}\n(nearby messages)\n{nearby}")
-
-    def match_live(oid: int, source: str):
-        """Find a live source by any name a person would use for it, without asking Telegram."""
-        key = source.strip().lower()
-        for s in nb.live.list_sources(owner_id=oid):
-            names = {s.ref.lower(), str(s.chat_id), str(s.bare_id), (s.title or "").lower()}
-            if s.username:
-                u = s.username.lower()
-                names |= {u, f"@{u}", f"t.me/{u}", f"https://t.me/{u}"}
-            if s.peer_type == "self":
-                names |= {"me", "self", "saved", "saved messages"}
-            if key and key in names:
-                return s
-        return None
-
     @tool("notebook_add_source", title="Add notebook source", idempotent=True)
     async def notebook_add_source(
         chat: Annotated[str, Field(description="@username, chat id, t.me link, or 'me' for Saved Messages.")],
@@ -571,7 +548,7 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
         nothing is deleted in Telegram. For an indexed source it deletes everything indexed from
         it, which is IRREVERSIBLE (re-import to rebuild)."""
         oid = owner()
-        live = await asyncio.to_thread(match_live, oid, source)
+        live = await asyncio.to_thread(nb.live.match_source, owner_id=oid, name=source)
         if live is not None:
             await asyncio.to_thread(nb.live.remove_source, owner_id=oid, chat_id=live.chat_id)
             return _ok({"deleted": True, "mode": "live", "note": "Only the pointer was removed; nothing changed in Telegram."})
@@ -648,7 +625,7 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
         if answer_with == "caller":
             payload["instructions"] = ASK_INSTRUCTIONS
             return _ok(payload)
-        results = [as_search_result(hit) for hit in live_hits] + list(index_results)
+        results = [hit.to_search_result(with_context=True) for hit in live_hits] + list(index_results)
         svc = nb.search(user)
         answer = await asyncio.to_thread(lambda: svc.generate_answer(query=question, results=results, **nb.llm_kwargs(user)))
         payload.update({"answer": answer, "cited": citations.cited_indices(answer, len(results))})
