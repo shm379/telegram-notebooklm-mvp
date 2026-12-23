@@ -420,13 +420,14 @@ Index a chat only when it needs search by meaning.
 What live mode cannot do, so nobody is surprised:
 
 - **Search is by word, not by meaning.** A question is broken into keywords
-  and each is searched (with Arabic/Persian spellings folded: `ي`/`ی`, `ك`/`ک`,
+  and each is searched as you typed it, then in its other spellings (`ي`/`ی`, `ك`/`ک`,
   the zero-width non-joiner, all three digit sets). Over MCP, the calling model
   passes synonyms in `keywords`.
 - **Telegram rate-limits search.** One question sends at most
-  `NOTEBOOK_LIVE_MAX_CALLS` requests (24) however many sources there are; with
-  more than twelve sources it asks once for the whole account and keeps what
-  belongs to the notebook. If Telegram asks for a long wait, the search returns
+  `NOTEBOOK_LIVE_MAX_CALLS` search requests (24) however many sources there are;
+  with more than twelve sources it searches the whole account and keeps what
+  belongs to the notebook. That only sees the account's newest matches, so the
+  reply warns that some can be missing; name one source to search it fully. If Telegram asks for a long wait, the search returns
   what it has with a warning.
 - **Telegram's transcription has a quota** for accounts without Premium, and
   only covers voice messages and round video notes. The reply says how much is

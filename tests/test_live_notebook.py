@@ -1,6 +1,8 @@
 import asyncio
 
+import pytest
 from live_fakes import NOW, FakeLiveClient, FakeMessage, channel, days_ago, user
+from telethon import errors
 
 from telegram_notebook.db import Repository
 from telegram_notebook.live import LiveNotebook
@@ -95,6 +97,8 @@ def test_many_sources_use_account_wide_search_and_filter(tmp_path):
     assert {call[1] for call in client.calls_of("search")} == {None}
     assert sorted(h.source_title for h in res.hits) == ["C1", "C2"]
     assert any("C13" in w for w in res.warnings)
+    # Account-wide search only returns the newest matches; say so rather than look complete.
+    assert any("whole account" in w for w in res.warnings)
 
 
 def test_scope_all_chats_ignores_sources(tmp_path):
@@ -337,3 +341,119 @@ def test_indexed_search_skips_embedding_when_nothing_indexed(tmp_path):
     repo = Repository(tmp_path / "store.db")
     repo.init()
     assert SearchService(repo, _ExplodingEmbeddings()).search(owner_id=OWNER, query="x") == []
+
+
+# ---- spellings: the search engine does not fold them, so we must ask both ways -----------------
+
+def _one_chat(tmp_path, text, **kw):
+    nb, _ = _nb(tmp_path, **kw)
+    nb.add_source(owner_id=OWNER, entity=HOMES)
+    return nb, FakeLiveClient({5: (HOMES, [FakeMessage(1, text)])})
+
+
+def test_persian_question_finds_a_message_typed_with_arabic_code_points(tmp_path):
+    nb, client = _one_chat(tmp_path, "اين كتاب خوبي است")
+    assert [h.message_id for h in _search(nb, client, "کتاب").hits] == [1]
+
+
+def test_arabic_spelled_question_finds_a_message_typed_in_persian(tmp_path):
+    nb, client = _one_chat(tmp_path, "این کتاب خوبی است")
+    assert [h.message_id for h in _search(nb, client, "كتاب").hits] == [1]
+
+
+def test_question_is_sent_to_telegram_as_typed(tmp_path):
+    nb, client = _one_chat(tmp_path, "آپارتمان نوساز در مسئله ۵۰۰۰")
+    assert [h.message_id for h in _search(nb, client, "آپارتمان").hits] == [1]
+    assert client.calls_of("search")[0][2] == "آپارتمان"
+
+
+def test_plural_typed_without_zwnj_finds_the_zwnj_form(tmp_path):
+    nb, client = _one_chat(tmp_path, "کتاب‌ها رسید")
+    (hit,) = _search(nb, client, "کتابها").hits
+    assert hit.message_id == 1 and hit.score > 0
+
+
+def test_other_spelling_is_still_searched_at_two_requests_per_source(tmp_path):
+    nb, _ = _nb(tmp_path)  # 24 requests over 12 sources: two variants each
+    chats = {}
+    for i in range(1, 13):
+        entity = channel(i, f"C{i}", username=f"c{i}")
+        nb.add_source(owner_id=OWNER, entity=entity)
+        chats[i] = (entity, [FakeMessage(1, "قيمت خانه")] if i == 7 else [])
+    client = FakeLiveClient(chats)
+    res = _search(nb, client, "قیمت خانه در مسقط")
+    assert [h.source_title for h in res.hits] == ["C7"]
+    assert len(client.calls_of("search")) == 24
+
+
+def test_one_search_request_never_asks_for_more_than_a_telegram_page(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+    _search(nb, client, top_k=300)
+    assert {call[3] for call in client.calls_of("search")} == {100}
+
+
+# ---- the shared client's FloodWait threshold ---------------------------------------------------
+
+def test_overlapping_searches_restore_the_flood_threshold(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+
+    async def scenario():
+        client.hold = {"خانه": asyncio.Event(), "مسقط": asyncio.Event()}
+        first = asyncio.create_task(nb.search(client, owner_id=OWNER, query="خانه"))
+        await asyncio.sleep(0.01)  # the first search is waiting on Telegram
+        second = asyncio.create_task(nb.search(client, owner_id=OWNER, query="مسقط"))
+        await asyncio.sleep(0.01)  # the second started while the threshold was already lowered
+        client.hold["خانه"].set()
+        await first
+        assert client.flood_sleep_threshold == 15  # the second search is still in flight
+        client.hold["مسقط"].set()
+        await second
+
+    run(scenario())
+    assert client.flood_sleep_threshold == 60  # the client's own value, not the lowered one
+
+
+def test_a_lower_flood_threshold_is_never_raised(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+    client.flood_sleep_threshold = 0
+    _search(nb, client)
+    assert set(client.thresholds_seen) == {0} and client.flood_sleep_threshold == 0
+
+
+# ---- failures that are not about one chat must not be reported as a missing chat -----------------
+
+def test_dead_session_is_raised_not_reported_as_a_missing_chat(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+    client.raise_on_search = errors.AuthKeyUnregisteredError(request=None)
+    with pytest.raises(errors.AuthKeyUnregisteredError):
+        _search(nb, client)
+    assert client.flood_sleep_threshold == 60
+
+
+def test_network_error_is_raised(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+    client.raise_on_search = ConnectionError("connection lost")
+    with pytest.raises(ConnectionError):
+        _search(nb, client)
+
+
+# ---- cache ------------------------------------------------------------------------------------
+
+def test_forget_drops_an_owners_cached_searches(tmp_path):
+    nb, client = _one_chat(tmp_path, "خانه")
+    _search(nb, client)
+    calls = len(client.calls_of("search"))
+    nb.forget(owner_id=OWNER)
+    _search(nb, client)
+    assert len(client.calls_of("search")) > calls
+
+
+def test_stored_transcripts_respect_the_date_window(tmp_path):
+    nb, repo = _nb(tmp_path)
+    nb.add_source(owner_id=OWNER, entity=FRIENDS)
+    for message_id, age in ((4, 30), (5, 10), (6, 1)):
+        repo.save_native_transcript(owner_id=OWNER, chat_id=-1000000000008, message_id=message_id, text="درباره خانه",
+                                    message_date=days_ago(age).isoformat(), created_at="x")
+    client = FakeLiveClient({8: (FRIENDS, [])})
+    res = _search(nb, client, since=days_ago(20), until=days_ago(5))
+    assert [h.message_id for h in res.hits] == [5]

@@ -101,3 +101,9 @@ def test_live_settings_defaults_and_overrides(monkeypatch):
     s = config.get_settings()
     assert (s.live_max_calls, s.live_cache_seconds, s.live_floodwait_seconds) == (7, 0, 3)
     config.get_settings.cache_clear()
+
+
+def test_transcript_search_ignores_zwnj_differences(tmp_path):
+    repo = _repo(tmp_path)
+    repo.save_native_transcript(owner_id=1, chat_id=-8, message_id=4, text="کتاب‌ها رسید", message_date=None, created_at="x")
+    assert [r["message_id"] for r in repo.search_native_transcripts(owner_id=1, terms=["کتابها"])] == [4]

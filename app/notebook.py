@@ -502,7 +502,9 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
             skipped += 0 if ok else 1
         return _ok({"indexed": added, "skipped": skipped})
 
-    @tool("notebook_save_note", title="Save note", idempotent=True)
+    # Not idempotent: with the default store it sends a message, and a client
+    # that retries an idempotent tool would post the note twice.
+    @tool("notebook_save_note", title="Save note")
     async def notebook_save_note(
         text: Annotated[str, Field(min_length=1, description="Text to remember.")],
         title: Annotated[Optional[str], Field(description="Short label for the note.")] = None,
@@ -529,6 +531,9 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
         en = await entry()
         msg = await guarded(en, lambda: en.client.send_message("me", body, parse_mode=None, link_preview=False))
         nb.live.add_source(owner_id=oid, entity=await en.client.get_me())
+        # A search made a moment ago may be cached as "nothing found"; the note
+        # just written has to be findable by the very next one.
+        nb.live.forget(owner_id=oid)
         return _ok({"saved": True, "store": "telegram", "message_id": getattr(msg, "id", None), "hashtags": hashtags,
                     "note": "Sent to your Saved Messages. Nothing is stored on the server."})
 

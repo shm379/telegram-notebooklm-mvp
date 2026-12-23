@@ -1,11 +1,19 @@
 """Text logic for live (Telegram-native) search. Pure functions, no I/O.
 
-Telegram's own search is lexical and matches whole words, so a question typed
-in natural language finds nothing if it is sent as-is. This module turns a
+Telegram's own search is lexical and matches words, so a question typed in
+natural language finds nothing if it is sent as-is. This module turns a
 question into the handful of short queries worth sending, and scores what comes
-back. It also folds the spellings Persian text is written in: the same word
-appears with Arabic or Persian code points (ي/ی, ك/ک), with or without the
-zero-width non-joiner, and with three different sets of digits.
+back.
+
+Persian is written several ways: the same word appears with Arabic or Persian
+code points (ي/ی, ك/ک), with or without the zero-width non-joiner, and with
+three sets of digits. Two rules follow, and they are different rules:
+
+* What is *sent* to Telegram is the word as it was typed, then its other
+  spellings as further queries. Telegram is not known to fold any of these, so
+  a folded word may match nothing at all.
+* What is *compared* here (scoring, stop words, de-duplication) is folded with
+  ``normalize``, which is lossy on purpose and never leaves this process.
 """
 
 from __future__ import annotations
@@ -26,8 +34,19 @@ _FOLD = str.maketrans({
 })
 _DIACRITICS = re.compile("[\u064b-\u065f\u0670]")
 _SPACE = re.compile(r"\s+")
-_TOKEN = re.compile(r"#?\w+")
+_ZWNJ = "\u200c"
+_TOKEN = re.compile(r"#?[\w\u200c]+")  # over the text as typed: the non-joiner is part of a word
 _NON_WORD = re.compile(r"\W+")
+
+_TO_ARABIC = str.maketrans({"ی": "ي", "ک": "ك"})
+_TO_PERSIAN = str.maketrans({"ي": "ی", "ك": "ک"})
+_ASCII_DIGITS = "0123456789"
+_PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+_TO_PERSIAN_DIGITS = str.maketrans(_ASCII_DIGITS, _PERSIAN_DIGITS)
+_TO_ASCII_DIGITS = str.maketrans(_PERSIAN_DIGITS + "٠١٢٣٤٥٦٧٨٩", _ASCII_DIGITS * 2)
+# Plural endings that are written attached, or after a non-joiner, or after a space.
+_PLURAL_ENDINGS = ("هایی", "های", "ها")
+_MIN_STEM = 3
 
 _MAX_PHRASE_TERMS = 4
 _VARIANT_BONUS = 0.1
@@ -64,16 +83,42 @@ _STOP_WORDS = frozenset(normalize(w) for w in (
 
 
 def keywords(query: str) -> list[str]:
-    """The terms of a question worth searching for, in order, without repeats."""
+    """The terms of a question worth searching for: as typed, in order, without repeats.
+
+    A term is dropped when all it amounts to, once folded, is stop words or
+    single characters. Two spellings of one word count as the same term.
+    """
     seen: set[str] = set()
     out: list[str] = []
-    for token in _TOKEN.findall(normalize(query)):
-        bare = token.lstrip("#")
-        if len(bare) < 2 or bare in _STOP_WORDS or token in seen:
+    for token in _TOKEN.findall(query or ""):
+        token = token.strip(_ZWNJ)
+        folded = normalize(token)
+        parts = folded.lstrip("#").split()
+        if not parts or all(len(part) < 2 or part in _STOP_WORDS for part in parts):
             continue
-        seen.add(token)
+        if folded in seen:
+            continue
+        seen.add(folded)
         out.append(token)
     return out
+
+
+def contains(haystack: str, term: str) -> bool:
+    """Whether ``term`` occurs in ``haystack`` once both are folded.
+
+    Tried a second time ignoring spaces, because one writer types "کتاب‌ها",
+    another "کتابها" and a third "کتاب ها". That second match has to start
+    where a word starts: otherwise "ماه" would be found inside "شما هم".
+    """
+    needle = normalize(term.lstrip("#"))
+    if not needle:
+        return False
+    text = normalize(haystack)
+    if needle in text:
+        return True
+    joined = needle.replace(" ", "")
+    words = text.split()
+    return any("".join(words[i:i + len(joined)]).startswith(joined) for i in range(len(words)))
 
 
 def hashtag(tag: str) -> str:
@@ -82,8 +127,32 @@ def hashtag(tag: str) -> str:
     return f"#{body}" if body else ""
 
 
-def _arabic_spelling(term: str) -> str:
-    return term.replace("ی", "ي").replace("ک", "ك")
+def _alternates(term: str) -> list[str]:
+    """Other ways the same word is written, most likely first. Never includes ``term`` itself."""
+    out: list[str] = []
+
+    def add(candidate: str) -> None:
+        candidate = candidate.strip()
+        if candidate and candidate != term and candidate not in out:
+            out.append(candidate)
+
+    # The commonest mismatch by far: the Arabic and Persian code points for yeh and kaf.
+    add(term.translate(_TO_ARABIC))
+    add(term.translate(_TO_PERSIAN))
+    if _ZWNJ in term:
+        add(term.replace(_ZWNJ, ""))
+        add(term.replace(_ZWNJ, " "))
+    else:
+        # A plural typed without the non-joiner cannot match one typed with it as
+        # a word, but Telegram matches prefixes, so the stem finds both.
+        for ending in _PLURAL_ENDINGS:
+            if term.endswith(ending) and len(term) - len(ending) >= _MIN_STEM:
+                add(term[: -len(ending)])
+                break
+    add(normalize(term))  # the lossy fold (آ→ا, ئ→ی, diacritics): how many people type it anyway
+    add(term.translate(_TO_ASCII_DIGITS))
+    add(term.translate(_TO_PERSIAN_DIGITS))
+    return out
 
 
 def query_variants(
@@ -95,24 +164,39 @@ def query_variants(
 ) -> list[str]:
     """The strings actually sent to Telegram for one question, best first.
 
-    Caller-supplied phrases come first (the calling model is the one that knows
-    the synonyms). Then the longest keyword alone, which is the query most
-    likely to find anything; then all the keywords together, which is the most
-    precise when few enough for one message to hold them; then the remaining
-    keywords, longest first. The order matters because a caller with many
-    chats can only afford the first one or two per chat. A keyword that can be
-    written with Arabic code points is also sent that way, because Telegram
-    does not fold them.
+    The order matters because a caller with many chats can only afford the
+    first one or two per chat:
+
+    1. the question's longest keyword, as typed: the query most likely to find
+       anything, and never displaced by what the caller added;
+    2. the caller's first phrase (the calling model is the one that knows the
+       synonyms);
+    3. that keyword's other spelling (ي/ی, ك/ک), so that without caller phrases
+       a message typed the other way is found on just two requests per chat;
+    4. the caller's remaining phrases;
+    5. all the keywords together, the most precise query when few enough for
+       one message to hold them;
+    6. the remaining keywords with their other spellings, then every rarer
+       alternate (non-joiner forms, plural stems, folded spelling, digits).
     """
     terms = keywords(query)
     singles = sorted(terms, key=len, reverse=True)
-    candidates: list[str] = [phrase.strip() for phrase in (extra or []) if phrase and phrase.strip()]
+    extras = [phrase.strip() for phrase in (extra or []) if phrase and phrase.strip()]
+    alternates = {term: _alternates(term) for term in singles}
+
+    candidates: list[str] = []
     candidates.extend(singles[:1])
+    candidates.extend(extras[:1])
+    if singles:
+        candidates.extend(alternates[singles[0]][:1])
+    candidates.extend(extras[1:])
     if 2 <= len(terms) <= _MAX_PHRASE_TERMS:
         candidates.append(" ".join(terms))
-    for term in singles:
+    for term in singles[1:]:
         candidates.append(term)
-        candidates.append(_arabic_spelling(term))
+        candidates.extend(alternates[term][:1])
+    for term in singles:
+        candidates.extend(alternates[term][1:])
 
     tag_text = hashtag(tag) if tag else ""
     if tag_text:
@@ -127,16 +211,14 @@ def query_variants(
 
 def score(text: str, *, terms: list[str], phrase: str, matched: int, age_days: float | None) -> float:
     """How well one message answers a query. Zero when no term occurs in it."""
-    haystack = normalize(text)
-    wanted = [normalize(term.lstrip("#")) for term in terms]
-    wanted = [term for term in wanted if term]
+    wanted = [term for term in terms if normalize(term.lstrip("#"))]
     if not wanted:
         return 0.0
-    coverage = sum(1 for term in wanted if term in haystack) / len(wanted)
+    coverage = sum(1 for term in wanted if contains(text, term)) / len(wanted)
     if coverage == 0:
         return 0.0
     needle = normalize(phrase)
-    phrase_bonus = _PHRASE_BONUS if " " in needle and needle in haystack else 0.0
+    phrase_bonus = _PHRASE_BONUS if " " in needle and needle in normalize(text) else 0.0
     variant_bonus = min(_VARIANT_BONUS_CAP, _VARIANT_BONUS * max(0, matched - 1))
     recency = 0.0
     if age_days is not None:

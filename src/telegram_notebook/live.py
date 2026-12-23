@@ -26,6 +26,7 @@ from typing import Any
 from .db import Repository
 from .live_query import hashtag, keywords, query_variants, score
 from .live_telegram import (
+    TELEGRAM_PAGE,
     LiveHit,
     SourceInfo,
     fetch_context,
@@ -47,22 +48,62 @@ _UNEXPLAINED_SCORE = 0.05  # Telegram matched it; our folding cannot see why
 _RECENT_FLOOR = 5
 
 
+def _chat_errors() -> tuple[type[BaseException], ...]:
+    """Failures that mean "this one chat cannot be opened", and nothing wider.
+
+    Anything else (a revoked session, a dropped connection, a malformed query)
+    is not about the chat and must reach the caller: reporting a dead session
+    as "could not open <chat>" would hide the one thing the person has to fix.
+    """
+    from telethon import errors
+
+    return (
+        ValueError,  # a stored peer that can no longer be built
+        errors.ChannelPrivateError,
+        errors.ChannelInvalidError,
+        errors.ChannelBannedError,
+        errors.ChannelPublicGroupNaError,
+        errors.ChatIdInvalidError,
+        errors.ChatForbiddenError,
+        errors.ChatAdminRequiredError,
+        errors.PeerIdInvalidError,
+        errors.UserIdInvalidError,
+        errors.UserBannedInChannelError,
+        errors.InputUserDeactivatedError,
+        errors.UsernameInvalidError,
+        errors.UsernameNotOccupiedError,
+    )
+
+
 @dataclass(slots=True)
 class LiveResult:
     hits: list[LiveHit] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
-def _age_days(date: str | None, now: datetime) -> float | None:
+def _parse(date: str | None) -> datetime | None:
     if not date:
         return None
     try:
         when = datetime.fromisoformat(date)
     except ValueError:
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    return max(0.0, (now - when).total_seconds() / 86400)
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _age_days(date: str | None, now: datetime) -> float | None:
+    when = _parse(date)
+    return None if when is None else max(0.0, (now - when).total_seconds() / 86400)
+
+
+def _within(date: str | None, since: datetime | None, until: datetime | None) -> bool:
+    """Whether a stored date falls in the asked-for window. An unknown date only fits an open window."""
+    if since is None and until is None:
+        return True
+    when = _parse(date)
+    if when is None:
+        return False
+    return (since is None or when >= since) and (until is None or when < until)
 
 
 class LiveNotebook:
@@ -87,6 +128,13 @@ class LiveNotebook:
         self._clock = clock
         self._now = now
         self._cache: dict[tuple, tuple[float, list[LiveHit]]] = {}
+        # id(client) -> (live calls in progress, the client's own threshold)
+        self._flood_scopes: dict[int, tuple[int, int]] = {}
+
+    def forget(self, *, owner_id: int) -> None:
+        """Drop an owner's cached searches, after something of theirs changed in Telegram."""
+        for key in [key for key in self._cache if key[0] == owner_id]:
+            del self._cache[key]
 
     # ---- sources ------------------------------------------------------------
 
@@ -146,16 +194,29 @@ class LiveNotebook:
         Telethon sleeps through any wait up to ``flood_sleep_threshold`` (60 s by
         default) without telling the caller. Lowering it keeps short waits
         invisible and lets long ones surface, so the search can stop and return.
+
+        The client is shared, and tool calls overlap. The client's own value is
+        remembered once, by the first call in, and put back by the last call
+        out; a call that restored what it found on entry would leave the
+        lowered value behind for good. A client already set lower is left alone.
         """
-        previous = getattr(client, "flood_sleep_threshold", None)
-        if previous is None:
+        current = getattr(client, "flood_sleep_threshold", None)
+        if current is None:
             yield
             return
-        client.flood_sleep_threshold = self.floodwait_seconds
+        key = id(client)
+        depth, original = self._flood_scopes.get(key, (0, current))
+        self._flood_scopes[key] = (depth + 1, original)
+        client.flood_sleep_threshold = min(original, self.floodwait_seconds)
         try:
             yield
         finally:
-            client.flood_sleep_threshold = previous
+            depth, original = self._flood_scopes[key]
+            if depth <= 1:
+                del self._flood_scopes[key]
+                client.flood_sleep_threshold = original
+            else:
+                self._flood_scopes[key] = (depth - 1, original)
 
     async def _cached(self, key: tuple, fetch: Callable[[], Any]) -> list[LiveHit]:
         entry = self._cache.get(key)
@@ -184,13 +245,14 @@ class LiveNotebook:
         from telethon.errors import FloodWaitError
 
         gate = asyncio.Semaphore(self.concurrency)
+        chat_errors = _chat_errors()
         unreachable: set[int] = set()
-        state = {"flooded": False}
+        state: dict[str, Any] = {"flooded": False, "fatal": None}
         results: list[tuple[str, list[LiveHit]]] = []
 
         async def one(source: SourceInfo | None, variant: str) -> None:
             async with gate:
-                if state["flooded"] or (source is not None and source.chat_id in unreachable):
+                if state["flooded"] or state["fatal"] or (source is not None and source.chat_id in unreachable):
                     return
                 key = (owner_id, source.chat_id if source else 0, variant, limit, since, until)
                 try:
@@ -203,17 +265,22 @@ class LiveNotebook:
                         state["flooded"] = True
                         warnings.append(f"Telegram asked to wait {exc.seconds}s; results are partial.")
                     return
-                except Exception as exc:  # a chat that was left, renamed or made private
+                except chat_errors as exc:  # a chat that was left, renamed or made private
                     if source is None:
-                        raise
-                    if source.chat_id not in unreachable:
+                        state["fatal"] = state["fatal"] or exc
+                    elif source.chat_id not in unreachable:
                         unreachable.add(source.chat_id)
                         warnings.append(f"Could not open {source.title or source.ref}; skipped ({type(exc).__name__}).")
+                    return
+                except Exception as exc:  # not about one chat: stop asking and let the caller see it
+                    state["fatal"] = state["fatal"] or exc
                     return
                 results.append((variant, hits))
 
         with self._short_floodwait(client):
             await asyncio.gather(*(one(source, variant) for source, variant in requests))
+        if state["fatal"] is not None:
+            raise state["fatal"]
         return results
 
     # ---- search ----------------------------------------------------------------------
@@ -261,6 +328,11 @@ class LiveNotebook:
                 # for the whole account and keep what belongs to the notebook.
                 everywhere = True
                 allowed = {s.chat_id for s in targets}
+                result.warnings.append(
+                    f"This notebook has {len(targets)} live sources, so Telegram was asked once per query for the "
+                    f"whole account (its newest {_GLOBAL_LIMIT} matches) instead of chat by chat. Matches in your "
+                    "sources can be missing; name one source to search it fully."
+                )
                 unseen = [s.title or s.ref for s in targets if not s.joined]
                 if unseen:
                     result.warnings.append(
@@ -274,7 +346,7 @@ class LiveNotebook:
         else:
             used = variants[: max(1, self.max_calls // len(targets))]
             requests = [(source, variant) for variant in used for source in targets][: self.max_calls]
-            limit = max(_MIN_CHAT_LIMIT, top_k * 2)
+            limit = min(TELEGRAM_PAGE, max(_MIN_CHAT_LIMIT, top_k * 2))
 
         batches = await self._fan_out(client, owner_id, requests, limit=limit, since=since, until=until, warnings=result.warnings)
 
@@ -291,7 +363,9 @@ class LiveNotebook:
         # Account-wide search has no target list: label transcript hits from
         # the stored sources and do not restrict them to particular chats.
         known = {s.chat_id: s for s in (targets or self.list_sources(owner_id=owner_id))}
-        self._merge_transcripts(owner_id, merged, terms, known, {s.chat_id for s in targets} if targets else None)
+        self._merge_transcripts(
+            owner_id, merged, terms, known, {s.chat_id for s in targets} if targets else None, since=since, until=until
+        )
 
         phrase = " ".join(terms)
         now = self._now()
@@ -323,6 +397,9 @@ class LiveNotebook:
         terms: list[str],
         by_chat: dict[int, SourceInfo],
         chat_ids: set[int] | None,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> None:
         """Add voice messages whose stored transcript matches: Telegram's search cannot hear audio."""
         rows = self.repository.search_native_transcripts(
@@ -334,6 +411,8 @@ class LiveNotebook:
             if existing is not None:
                 if not existing.text:
                     existing.text = row["text"] or ""
+                continue
+            if not _within(row.get("message_date"), since, until):
                 continue
             source = by_chat.get(row["chat_id"])
             merged[key] = LiveHit(
@@ -397,7 +476,7 @@ class LiveNotebook:
                 except FloodWaitError as exc:
                     result.warnings.append(f"Telegram asked to wait {exc.seconds}s; results are partial.")
                     break
-                except Exception as exc:
+                except _chat_errors() as exc:
                     result.warnings.append(f"Could not open {source.title or source.ref}; skipped ({type(exc).__name__}).")
         result.hits = sorted(hits, key=lambda h: h.date or "", reverse=True)[:limit]
         return result

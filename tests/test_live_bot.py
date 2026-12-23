@@ -222,3 +222,50 @@ def test_live_hit_search_result_can_carry_its_context():
                            {"id": 3, "date": None, "sender": None, "text": "هنوز نه"}])
     assert hit.to_search_result().chunk_text == "خانه خریدی؟"
     assert hit.to_search_result(with_context=True).chunk_text == "خانه خریدی؟\n(nearby messages)\nAda: سلام\n?: هنوز نه"
+
+
+# ---- found in review ------------------------------------------------------------------------
+
+def _indexed(n):
+    return [SearchResult(score=1.0, channel_title=f"Indexed{i}", channel_url="u", message_url=f"https://x/{i}",
+                         chunk_text="خانه در آرشیو") for i in range(1, n + 1)]
+
+
+def test_search_keeps_room_for_indexed_results(bot):
+    bot.client.chats[5] = (HOMES, [FakeMessage(i, f"خانه شماره {i}") for i in range(1, 8)])
+    bot._handle_command(10, 1, "/live add @omanhomes")
+    bot.search.results = _indexed(4)
+    bot._handle_command(10, 1, "/search خانه")
+    reply = bot.api.last
+    assert reply.count("Oman Homes") == 3 and "Indexed1" in reply and "Indexed2" in reply and "Indexed3" not in reply
+
+
+def test_ask_gives_the_answer_both_kinds_of_result(bot):
+    bot.client.chats[5] = (HOMES, [FakeMessage(i, f"خانه شماره {i}") for i in range(1, 8)])
+    bot._handle_command(10, 1, "/live add @omanhomes")
+    bot.search.results = _indexed(4)
+    bot._handle_command(10, 1, "/ask خانه")
+    titles = [r.channel_title for r in bot.search.asked_with]
+    assert titles.count("Oman Homes") == 3 and titles[-2:] == ["Indexed1", "Indexed2"]
+
+
+def test_search_escapes_html_in_chat_text(bot):
+    bot.client.chats[5] = (HOMES, [FakeMessage(1, "خانه <b>ارزان</b> & خوب")])
+    bot._handle_command(10, 1, "/live add @omanhomes")
+    bot._handle_command(10, 1, "/search خانه")
+    assert "&lt;b&gt;ارزان&lt;/b&gt; &amp; خوب" in bot.api.last
+
+
+def test_search_shows_live_warnings(bot):
+    bot._handle_command(10, 1, "/live add @omanhomes")
+    bot.client.dead_chats = {5}
+    bot._handle_command(10, 1, "/search خانه")
+    assert "Could not open Oman Homes" in bot.api.last
+
+
+def test_ask_reports_live_warnings(bot):
+    bot._handle_command(10, 1, "/live add @omanhomes")
+    bot._handle_command(10, 1, "/live add -1000000000008")
+    bot.client.dead_chats = {5}
+    bot._handle_command(10, 1, "/ask خانه خریدی")
+    assert any("Could not open Oman Homes" in (m or "") for m in bot.api.messages)

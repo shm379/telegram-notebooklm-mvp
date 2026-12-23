@@ -243,3 +243,18 @@ def test_live_hit_to_dict_always_carries_a_locator():
     assert d["origin"] == "telegram_live"
     assert (d["chat_id"], d["message_id"], d["source"]["title"], d["url"]) == (-1000000000005, 3, "Oman Homes", None)
     assert "context" not in d and "source_info" not in d
+
+
+def test_search_sends_one_request_even_when_the_page_is_short():
+    # Telethon's iterator asks again after a short page from a channel; a search here is one request.
+    client = FakeLiveClient({5: (CHAN, [FakeMessage(i, "خانه") for i in range(1, 4)])})
+    hits = run(search_chat(client, SourceInfo.from_entity(CHAN), "خانه", limit=16))
+    assert len(hits) == 3 and len(client.calls_of("search")) == 1
+    run(search_global(client, "خانه"))
+    assert len(client.calls_of("search")) == 2
+
+
+def test_recent_messages_of_a_short_chat_is_one_request():
+    client = FakeLiveClient({5: (CHAN, [FakeMessage(1, "a"), FakeMessage(2, "b")])})
+    run(recent_messages(client, SourceInfo.from_entity(CHAN), limit=30))
+    assert len(client.calls_of("history")) == 1

@@ -242,6 +242,27 @@ def hit_from_message(message: Any, source: SourceInfo) -> LiveHit:
     )
 
 
+TELEGRAM_PAGE = 100  # the most messages Telegram returns for one request
+
+
+async def _first_page(iterator: Any) -> list[Any]:
+    """The messages of the first response only, so that one call is one request.
+
+    Telethon's iterator cannot tell a short page from a channel apart from a
+    page with messages withheld, so it asks again whenever it got fewer than
+    it wanted. For a search that is a second request for nothing, which would
+    silently double the request budget. ``buffer`` is the page the iterator is
+    handing out; stopping when it is used up stops before the next request.
+    """
+    out: list[Any] = []
+    async for message in iterator:
+        out.append(message)
+        page = getattr(iterator, "buffer", None)
+        if page is not None and len(out) >= len(page):
+            break
+    return out
+
+
 def _in_window(message: Any, since: datetime | None) -> bool:
     date = getattr(message, "date", None)
     return since is None or date is None or date >= since
@@ -256,12 +277,11 @@ async def search_chat(
     since: datetime | None = None,
     until: datetime | None = None,
 ) -> list[LiveHit]:
-    """Telegram's own search inside one chat."""
-    hits: list[LiveHit] = []
-    async for message in client.iter_messages(source.peer(), search=q, limit=limit, offset_date=until):
-        if message is not None and _in_window(message, since):
-            hits.append(hit_from_message(message, source))
-    return hits
+    """Telegram's own search inside one chat. One request; at most a page of results."""
+    page = await _first_page(
+        client.iter_messages(source.peer(), search=q, limit=min(limit, TELEGRAM_PAGE), offset_date=until)
+    )
+    return [hit_from_message(m, source) for m in page if m is not None and _in_window(m, since)]
 
 
 async def search_global(
@@ -272,9 +292,12 @@ async def search_global(
     since: datetime | None = None,
     until: datetime | None = None,
 ) -> list[LiveHit]:
-    """Telegram's own search across every chat of the account."""
+    """Telegram's own search across every chat of the account. One request."""
+    page = await _first_page(
+        client.iter_messages(None, search=q, limit=min(limit, TELEGRAM_PAGE), offset_date=until)
+    )
     hits: list[LiveHit] = []
-    async for message in client.iter_messages(None, search=q, limit=limit, offset_date=until):
+    for message in page:
         chat = getattr(message, "chat", None) if message is not None else None
         if chat is None or not _in_window(message, since):
             continue
@@ -291,11 +314,11 @@ async def fetch_context(
     after: int = 2,
 ) -> list[dict[str, Any]]:
     """The messages just before and after one message, oldest first, without the message itself."""
-    window = await client.get_messages(
+    window = await _first_page(client.iter_messages(
         source.peer(), limit=before + after + 1, offset_id=message_id, add_offset=-(after + 1)
-    )
+    ))
     out = []
-    for message in sorted((m for m in window or [] if m is not None), key=lambda m: m.id):
+    for message in sorted((m for m in window if m is not None), key=lambda m: m.id):
         text = message_text(message)
         if message.id == message_id or not text:
             continue
@@ -305,12 +328,16 @@ async def fetch_context(
 
 
 async def recent_messages(client: Any, source: SourceInfo, *, limit: int = 60) -> list[LiveHit]:
-    """The newest messages of a chat that have any text, newest first."""
-    hits: list[LiveHit] = []
-    async for message in client.iter_messages(source.peer(), limit=limit):
-        if message is not None and message_text(message):
-            hits.append(hit_from_message(message, source))
-    return hits
+    """The newest messages of a chat that have any text, newest first.
+
+    Up to a page this is one request; a larger ``limit`` pages through history.
+    """
+    iterator = client.iter_messages(source.peer(), limit=limit)
+    if limit <= TELEGRAM_PAGE:
+        messages = await _first_page(iterator)
+    else:
+        messages = [message async for message in iterator]
+    return [hit_from_message(m, source) for m in messages if m is not None and message_text(m)]
 
 
 def _transcript(

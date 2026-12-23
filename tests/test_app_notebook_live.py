@@ -334,3 +334,28 @@ def test_job_worker_can_be_switched_off(rig, monkeypatch):
         assert rig.nb.worker.is_alive()
     finally:
         rig.nb.stop()
+
+
+# ---- found in review ------------------------------------------------------------------------
+
+def test_save_note_is_not_advertised_as_idempotent(rig):
+    # It sends a message; a client that retries an "idempotent" tool would post the note twice.
+    tool_list = asyncio.run(rig.mcp.list_tools())
+    note = next(t for t in tool_list if t.name == "notebook_save_note")
+    assert note.annotations.idempotentHint is False
+
+
+def test_note_saved_after_an_empty_search_is_found_straight_away(rig):
+    rig.call("notebook_add_source", chat="me")
+    assert rig.call("notebook_search", query="ایده")["results"] == []  # now cached as empty
+    rig.call("notebook_save_note", text="یک ایده خوب")
+    rig.client.chats[0][1].append(FakeMessage(50, rig.client.sent[0][1], chat=ME))
+    assert [r["message_id"] for r in rig.call("notebook_search", query="ایده")["results"]] == [50]
+
+
+def test_dead_session_tells_the_caller_to_reconnect(rig):
+    from telethon import errors
+    rig.call("notebook_add_source", chat="@omanhomes")
+    rig.client.raise_on_search = errors.AuthKeyUnregisteredError(request=None)
+    out = rig.call("notebook_search", query="خانه")
+    assert out["ok"] is False and "Reconnect" in out["error"]

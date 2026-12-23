@@ -2,18 +2,29 @@
 
 It answers the handful of calls the live code makes (search, history around a
 message, one message by id, the transcription request, sending a message) from
-in-memory data, and records every call so a test can count requests.
+in-memory data, and records every request so a test can count them.
+
+It is deliberately no kinder than the real thing, because a test that passes
+against a forgiving fake proves nothing:
+
+* Search compares code points as stored. It does not fold ي/ی or ك/ک, does not
+  drop the zero-width non-joiner and does not convert digits. A query word
+  matches a message word it is a prefix of, which is how Telegram's own search
+  behaves; every word of the query must match.
+* ``iter_messages`` pages the way Telethon does. One "search" or "history"
+  entry is recorded per request sent, and a consumer that keeps iterating
+  after a short first page causes a second request, exactly as Telethon's
+  iterator does for channels.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from telethon import errors, functions, types
-
-from telegram_notebook.live_query import normalize
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 
@@ -61,6 +72,76 @@ class FakeMessage:
         self.post_author = post_author
 
 
+_WORD = re.compile(r"[#\w\u200c]+")
+
+
+def _words(text: str) -> list[str]:
+    return [word.lower() for word in _WORD.findall(text or "")]
+
+
+def matches(query: str, text: str) -> bool:
+    """Whether Telegram's search would return a message with ``text`` for ``query``."""
+    have = _words(text)
+    return all(any(word.startswith(wanted) for word in have) for wanted in _words(query))
+
+
+class FakeMessageIter:
+    """What ``client.iter_messages`` returns: an async iterator that sends requests as it goes."""
+
+    def __init__(self, client, kind: str, chat_id, found: list, limit: int | None, search: str | None):
+        self.client = client
+        self.kind = kind
+        self.chat_id = chat_id
+        self.search = search
+        self.limit = limit
+        self.buffer = None  # Telethon's name: the messages of the page being consumed
+        self.total = None
+        self._found = found
+        self._index = 0
+        self._yielded = 0
+        self._exhausted = False
+
+    def __aiter__(self):
+        return self
+
+    async def _request(self) -> None:
+        client = self.client
+        client.calls.append((self.kind, self.chat_id, self.search, self.limit))
+        client.thresholds_seen.append(client.flood_sleep_threshold)
+        await asyncio.sleep(0)  # a real request yields to other tasks
+        gate = client.hold.get(self.search)
+        if gate is not None:
+            await gate.wait()
+        if self.kind == "search":
+            client._searches += 1
+            flood = client.flood_on_search.get(client._searches)
+            if flood:
+                raise errors.FloodWaitError(request=None, capture=flood)
+            if client.raise_on_search is not None:
+                raise client.raise_on_search
+        if self.chat_id is not None and self.chat_id in client.dead_chats:
+            raise errors.ChannelPrivateError(request=None)
+
+    async def __anext__(self):
+        if self.buffer is None or self._index >= len(self.buffer):
+            if self._exhausted or (self.limit is not None and self._yielded >= self.limit):
+                raise StopAsyncIteration
+            await self._request()
+            if self.buffer is None:
+                self.buffer = self._found if self.limit is None else self._found[: self.limit]
+                self.total = len(self._found)
+            else:
+                self.buffer = []  # the follow-up page: nothing more to give
+            self._index = 0
+            if not self.buffer:
+                self._exhausted = True
+                raise StopAsyncIteration
+        message = self.buffer[self._index]
+        self._index += 1
+        self._yielded += 1
+        return message
+
+
 def bare_id(peer) -> int | None:
     """The plain id behind whatever was passed as a peer (entity or input peer)."""
     if peer is None:
@@ -86,6 +167,8 @@ class FakeLiveClient:
         self.thresholds_seen: list[int] = []
         self.flood_on_search: dict[int, int] = {}   # nth search call (1-based) -> seconds
         self.dead_chats: set[int] = set()            # chat ids that can no longer be opened
+        self.raise_on_search: Exception | None = None  # e.g. a revoked session or a dropped connection
+        self.hold: dict[str, asyncio.Event] = {}     # search text -> the request waits until this is set
         self.transcribe: dict = {}                   # how TranscribeAudioRequest behaves
         self._handlers: list = []
         self._searches = 0
@@ -102,48 +185,34 @@ class FakeLiveClient:
         if chat_id is None:
             out = [m for _entity, messages in self.chats.values() for m in messages]
         else:
-            if chat_id in self.dead_chats:
-                raise errors.ChannelPrivateError(request=None)
             out = list(self.chats.get(chat_id, (None, []))[1])
         return sorted(out, key=lambda m: (m.date, m.id), reverse=True)
 
-    def iter_messages(self, peer, *, search: str | None = None, limit: int | None = None, offset_date=None, **_kw):
+    def iter_messages(self, peer, *, search: str | None = None, limit: int | None = None, offset_date=None,
+                      offset_id: int = 0, add_offset: int = 0):
         chat_id = bare_id(peer)
-        self.calls.append(("search" if search is not None else "history", chat_id, search, limit))
-        self.thresholds_seen.append(self.flood_sleep_threshold)
-        flood = None
-        if search is not None:
-            self._searches += 1
-            flood = self.flood_on_search.get(self._searches)
+        if offset_id:  # a window around one message, newest first
+            by_id = sorted(self._messages(chat_id), key=lambda m: m.id, reverse=True)
+            older_from = next((i for i, m in enumerate(by_id) if m.id < offset_id), len(by_id))
+            window = by_id[max(0, older_from + add_offset):][:limit]
+            return FakeMessageIter(self, "around", chat_id, window, limit, None)
+        if chat_id is not None and chat_id in self.dead_chats:
+            found = []
+        else:
+            found = [
+                message for message in self._messages(chat_id)
+                if (offset_date is None or message.date < offset_date)
+                and (search is None or matches(search, message.message))
+            ]
+        return FakeMessageIter(self, "search" if search is not None else "history", chat_id, found, limit, search)
 
-        async def _gen():
-            if flood:
-                raise errors.FloodWaitError(request=None, capture=flood)
-            words = normalize(search or "").replace("#", "").split()
-            count = 0
-            for message in self._messages(chat_id):
-                if offset_date is not None and message.date >= offset_date:
-                    continue
-                if words and not all(word in normalize(message.message) for word in words):
-                    continue
-                yield message
-                count += 1
-                if limit is not None and count >= limit:
-                    return
-
-        return _gen()
-
-    async def get_messages(self, peer, *, ids=None, limit: int | None = None, offset_id: int = 0, add_offset: int = 0):
+    async def get_messages(self, peer, *, ids):
         chat_id = bare_id(peer)
+        if chat_id in self.dead_chats:
+            raise errors.ChannelPrivateError(request=None)
         messages = self._messages(chat_id)
-        if ids is not None:
-            self.calls.append(("get", chat_id, ids))
-            return next((m for m in messages if m.id == ids), None)
-        self.calls.append(("around", chat_id, offset_id, add_offset, limit))
-        by_id = sorted(messages, key=lambda m: m.id, reverse=True)
-        older_from = next((i for i, m in enumerate(by_id) if m.id < offset_id), len(by_id))
-        start = max(0, older_from + add_offset)
-        return by_id[start:start + (limit or len(by_id))]
+        self.calls.append(("get", chat_id, ids))
+        return next((m for m in messages if m.id == ids), None)
 
     # ---- requests -----------------------------------------------------------------
     def add_event_handler(self, callback, event=None):

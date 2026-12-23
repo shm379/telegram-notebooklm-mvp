@@ -9,7 +9,7 @@ from typing import Any
 from .crypto import decrypt as _decrypt
 from .crypto import encrypt as _encrypt
 from .keyword_search import query_terms
-from .live_query import normalize as _normalize
+from .live_query import contains as _contains
 
 # Columns holding secrets that are encrypted at rest (see crypto.py).
 _BOT_USER_SECRETS = ("api_hash", "session_string", "gemini_api_key")
@@ -1332,8 +1332,7 @@ self, *, bot_user_id: int, chat_id: int, username: str | None, first_name: str |
         transcribed once is only findable through this. The table holds one row
         per transcribed message, small enough to scan in process.
         """
-        wanted = [_normalize(term.lstrip("#")) for term in terms]
-        wanted = [term for term in wanted if term]
+        wanted = [term for term in terms if term and term.lstrip("#").strip()]
         if not wanted:
             return []
         with self.lock:
@@ -1349,8 +1348,7 @@ self, *, bot_user_id: int, chat_id: int, username: str | None, first_name: str |
         for row in rows:
             if allowed is not None and row["chat_id"] not in allowed:
                 continue
-            haystack = _normalize(row["text"] or "")
-            if any(term in haystack for term in wanted):
+            if any(_contains(row["text"] or "", term) for term in wanted):
                 out.append(dict(row))
                 if len(out) >= limit:
                     break

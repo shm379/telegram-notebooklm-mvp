@@ -999,7 +999,7 @@ class NotebookBot:
             return
         user = self.services.repository.get_bot_user(bot_user_id=bot_user_id)
         vertex_config = self._vertex_search_config(user)
-        live_results = self._live_results(user, bot_user_id, query, source, tag)
+        live_results, warnings = self._live_results(user, bot_user_id, query, source, tag)
         try:
             results = self._search_service_for_user(user).search(
                 owner_id=bot_user_id, query=query, channel_url=source, tag=tag, top_k=5, vertex_config=vertex_config
@@ -1010,13 +1010,19 @@ class NotebookBot:
                 self.services.api.send_message(chat_id=chat_id, text="Search failed. Please try again later.")
                 return
             results = []
-        results = (live_results + list(results))[:5]
+        results = self._merge_results(live_results, list(results))
+        notes = "".join(f"\n\n⚠️ {html.escape(w)}" for w in warnings)
         if not results:
-            self.services.api.send_message(chat_id=chat_id, text="No results found.")
+            self.services.api.send_message(chat_id=chat_id, text=f"No results found.{notes}")
         else:
-            # A private chat or basic group has no message link: leave the line out.
-            resp = ["\n".join(p for p in (r.channel_title, r.chunk_text[:300], r.message_url) if p) for r in results]
-            self.services.api.send_message(chat_id=chat_id, text="\n\n".join(resp))
+            # The reply is sent as HTML, and this is text from arbitrary chats: escape it,
+            # or one "<" makes Telegram reject the whole message. A private chat or basic
+            # group has no message link: leave the line out.
+            resp = [
+                "\n".join(html.escape(p) for p in (r.channel_title, r.chunk_text[:300], r.message_url) if p)
+                for r in results
+            ]
+            self.services.api.send_message(chat_id=chat_id, text="\n\n".join(resp) + notes)
 
     def _ask_brain(self, chat_id: int, bot_user_id: int, query: str, source: str | None, tag: str | None = None) -> None:
         if not query:
@@ -1028,9 +1034,9 @@ class NotebookBot:
         self.services.api.send_message(chat_id=chat_id, text="AI Brain is thinking...")
         try:
             search_service = self._search_service_for_user(user)
-            live_results = self._live_results(user, bot_user_id, query, source, tag, with_context=True)
+            live_results, live_warnings = self._live_results(user, bot_user_id, query, source, tag, with_context=True)
             indexed = search_service.search(owner_id=bot_user_id, query=query, channel_url=source, tag=tag, top_k=5, vertex_config=vertex_config)
-            results = (live_results + list(indexed))[:5]
+            results = self._merge_results(live_results, list(indexed))
             answer = search_service.generate_answer(
                 query=query,
                 results=results,
@@ -1049,6 +1055,8 @@ class NotebookBot:
                 results, used or None, limit=None if used else 3, escape=html.escape,
             )
             self.services.api.send_message(chat_id=chat_id, text=f"<b>Sources:</b>\n{block}", disable_web_page_preview=True)
+        if live_warnings:
+            self.services.api.send_message(chat_id=chat_id, text="\n".join(f"⚠️ {html.escape(w)}" for w in live_warnings))
 
     # ---- live sources: chats read from Telegram at question time, nothing copied ----
 
@@ -1064,27 +1072,39 @@ class NotebookBot:
             )
         return live
 
+    @staticmethod
+    def _merge_results(live: list, indexed: list, limit: int = 5) -> list:
+        """Live results first, but the index always keeps a share of the reply.
+
+        Without the reserve, five live hits would push out every indexed
+        result, including ones a paid embedding search just found.
+        """
+        reserved = min(2, len(indexed))
+        head = live[: limit - reserved]
+        return head + indexed[: limit - len(head)]
+
     def _live_results(
         self, user: dict | None, bot_user_id: int, query: str, source: str | None, tag: str | None,
         *, with_context: bool = False, top_k: int = 5,
-    ) -> list:
+    ) -> tuple[list, list[str]]:
         """Search the user's live sources with Telegram's own search.
 
-        Returns ``[]`` without opening a connection when there is nothing live to
-        search, and on any failure: live results are an addition to the indexed
-        search, never a reason for /search or /ask to fail.
+        Returns ``(results, warnings)``. Both are empty, and no connection is
+        opened, when there is nothing live to search; and on any failure, since
+        live results are an addition to the indexed search, never a reason for
+        /search or /ask to fail.
         """
         if not user or not user.get("session_string"):
-            return []
+            return [], []
         live = self._live()
         chosen = None
         if source:
             match = live.match_source(owner_id=bot_user_id, name=source)
             if match is None:
-                return []  # --source names an indexed source; the index answers it
+                return [], []  # --source names an indexed source; the index answers it
             chosen = [match]
         elif not live.list_sources(owner_id=bot_user_id):
-            return []
+            return [], []
         try:
             client = self._user_client(user)
 
@@ -1098,8 +1118,8 @@ class NotebookBot:
             found = self._async_to_sync(_do())
         except Exception:
             logger.exception("Live search failed for user %s", bot_user_id)
-            return []
-        return [hit.to_search_result(with_context=with_context) for hit in found.hits]
+            return [], ["Live search failed; showing indexed results only."]
+        return [hit.to_search_result(with_context=with_context) for hit in found.hits], list(found.warnings)
 
     def _handle_live(self, chat_id: int, bot_user_id: int, args: str) -> None:
         user = self._connected_user(chat_id, bot_user_id)
