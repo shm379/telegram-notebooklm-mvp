@@ -2,6 +2,9 @@
 #
 # Services:
 #   bot — the Telegram bot worker. No exposed ports.
+#   mcp — the multi-user MCP server (server.py): OAuth login page + /mcp endpoint on
+#         port 8000. Assign it a public HTTPS domain in Coolify and set PUBLIC_BASE_URL
+#         to that origin; MCP clients (claude.ai, Claude Code, Cursor, ...) connect there.
 #   web — the web UI/API on port 8000, INTERNAL ONLY (not published to the host
 #         and not assigned a public domain). Reachable only inside the Coolify
 #         stack network at http://web:8000.
@@ -9,7 +12,10 @@
 # Environment variables below are surfaced in Coolify's UI. Set them there.
 #   Required:  TELEGRAM_BOT_TOKEN
 #   Telegram:  TELEGRAM_API_ID, TELEGRAM_API_HASH (and optionally TELEGRAM_SESSION_STRING)
-#   AI:        set at least one of GEMINI_API_KEY / OPENAI_API_KEY
+#   AI:        NABUGATE_API_KEY (preferred), or one of GEMINI_API_KEY / OPENAI_API_KEY.
+#              Not needed at all for a notebook that only has live sources.
+#   MCP:       PUBLIC_BASE_URL and APP_SECRET_KEY (TG_API_ID / TG_API_HASH default to the
+#              TELEGRAM_* values above)
 #
 # To later expose the web UI publicly, assign a domain to the `web` service in
 # Coolify (it listens on container port 8000) — but note it has NO authentication.
@@ -27,13 +33,23 @@ x-app-env: &app-env
   TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
   TELEGRAM_SESSION_STRING: ${TELEGRAM_SESSION_STRING:-}
   TELEGRAM_SESSION_NAME: ${TELEGRAM_SESSION_NAME:-telegram-notebook}
-  # AI providers (set at least one)
+  # One key encrypts stored Telegram sessions for every service. The bot and the MCP
+  # server share the database, so they must share this, or the bot cannot read the
+  # sessions the server stored. Falls back to APP_SECRET_KEY, which the server uses.
+  SECRETS_KEY: ${SECRETS_KEY:-${APP_SECRET_KEY:-}}
+  # AI providers. NabuGate is the only credential the project should need.
+  NABUGATE_BASE_URL: ${NABUGATE_BASE_URL:-https://gate.nabuxai.com/v1}
+  NABUGATE_API_KEY: ${NABUGATE_API_KEY:-}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   TRANSCRIPTION_PROVIDER: ${TRANSCRIPTION_PROVIDER:-gemini}
   TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-gemini-flash-latest}
   EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+  # Live notebook (sources read from Telegram at question time; nothing copied)
+  NOTEBOOK_LIVE_MAX_CALLS: ${NOTEBOOK_LIVE_MAX_CALLS:-24}
+  NOTEBOOK_LIVE_CACHE_SECONDS: ${NOTEBOOK_LIVE_CACHE_SECONDS:-120}
+  NOTEBOOK_LIVE_FLOODWAIT_SECONDS: ${NOTEBOOK_LIVE_FLOODWAIT_SECONDS:-15}
   # Chunking / search
   CHUNK_SIZE: ${CHUNK_SIZE:-900}
   CHUNK_OVERLAP: ${CHUNK_OVERLAP:-120}
@@ -58,6 +74,37 @@ services:
     volumes:
       - tg-data:/app/data
     command: ["python", "-m", "telegram_notebook.bot"]
+
+  mcp:
+    build: .
+    image: telegram-notebooklm:latest
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      # The Telegram application every user logs in through (my.telegram.org).
+      TG_API_ID: ${TG_API_ID:-${TELEGRAM_API_ID:-}}
+      TG_API_HASH: ${TG_API_HASH:-${TELEGRAM_API_HASH:-}}
+      # Public HTTPS origin of this service, no trailing slash. It is the OAuth issuer.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      # At least 32 random characters. Encrypts sessions and signs cookies.
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-}
+      ALLOWED_PHONES: ${ALLOWED_PHONES:-}
+      MCP_PORT: "8000"
+      # The bot service already runs the import worker for this database. Two workers
+      # run an import twice (each requeues the other's running job at startup). Remove
+      # this line only if you deploy mcp without the bot.
+      NOTEBOOK_JOB_WORKER: "0"
+    volumes:
+      - tg-data:/app/data
+    expose:
+      - "8000"
+    command: ["python", "server.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 
   web:
     build: .

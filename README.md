@@ -393,6 +393,90 @@ The response includes the number of imported chats/messages and the full Markdow
 
 ---
 
+## Live sources vs indexed sources
+
+A notebook source is one of two kinds.
+
+| | Live source (default) | Indexed source |
+| --- | --- | --- |
+| What is stored on our side | A pointer to the chat (id, title, access hash) | Every message's text, its chunks and their embeddings |
+| Search | Telegram's own search, at question time | Semantic (vector) + keyword, over the stored copy |
+| Voice / video notes | Telegram's own transcription, on request | Transcribed on import by the configured AI provider |
+| Who writes the answer | The model that called the tool (MCP), or the bot's LLM | The same |
+| Cost to run | None: no embedding, transcription or LLM call | An AI call per chunk on import, plus storage |
+| Ready | Immediately | After the import finishes |
+
+Live is the default because it costs nothing to keep: Telegram already stores
+the messages, already searches them and already transcribes voice messages.
+Index a chat only when it needs search by meaning.
+
+```text
+/live add @some_channel        bot: attach a chat as a live source
+/live list                     bot: show live sources
+/live remove @some_channel     bot: forget it (nothing changes in Telegram)
+/search price of a townhouse   live results first, then indexed ones
+```
+
+What live mode cannot do, so nobody is surprised:
+
+- **Search is by word, not by meaning.** A question is broken into keywords
+  and each is searched (with Arabic/Persian spellings folded: `ي`/`ی`, `ك`/`ک`,
+  the zero-width non-joiner, all three digit sets). Over MCP, the calling model
+  passes synonyms in `keywords`.
+- **Telegram rate-limits search.** One question sends at most
+  `NOTEBOOK_LIVE_MAX_CALLS` requests (24) however many sources there are; with
+  more than twelve sources it asks once for the whole account and keeps what
+  belongs to the notebook. If Telegram asks for a long wait, the search returns
+  what it has with a warning.
+- **Telegram's transcription has a quota** for accounts without Premium, and
+  only covers voice messages and round video notes. The reply says how much is
+  left. A finished transcript is stored once, so it is never paid for twice
+  and stays searchable.
+- Private chats and basic groups have no `t.me` message links. Results always
+  carry the chat id and message id, and a link when Telegram has one.
+
+---
+
+## MCP server over HTTP (multi-user)
+
+`server.py` + `app/` is a multi-user MCP server. Each person logs into their
+own Telegram account on its login page (phone, code, optional two-step
+password), and any MCP client (claude.ai, Claude Desktop, Claude Code, Cursor)
+connects to `PUBLIC_BASE_URL/mcp` over OAuth 2.1. It is separate from the
+stdio server described in the next section.
+
+```bash
+pip install -r requirements.txt
+export TG_API_ID=...  TG_API_HASH=...            # from https://my.telegram.org
+export PUBLIC_BASE_URL=https://tg.example.com    # the server's public HTTPS origin
+export APP_SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+python server.py
+```
+
+With Docker, the `mcp` service in `docker-compose.yaml` runs it next to the
+bot on the same database. That service sets `NOTEBOOK_JOB_WORKER=0`, because
+the bot already runs the import worker and two workers on one database run an
+import twice.
+
+Tool families:
+
+```text
+telegram_*            act on the account: chats, messages, files, groups, contacts
+notebook_add_source   attach a chat (mode=live keeps a pointer; mode=index imports it)
+notebook_search       live sources via Telegram search + indexed sources by meaning
+notebook_ask          numbered passages [1]..[n] with links; the caller writes the answer
+notebook_summarize    material for a summary; the caller writes it
+notebook_save_note    send a note to the account's Saved Messages with #hashtags
+notebook_transcribe   Telegram's own transcription of a voice message
+notebook_import_chat  the indexed (paid) path, plus jobs, topics, timeline, export, tags
+```
+
+`notebook_ask` and `notebook_summarize` return the material and let the
+calling model write the text, so the server makes no LLM call. Pass
+`answer_with="server"` to have the server's own LLM write it instead.
+
+---
+
 ## MCP Server
 
 A **Telegram MCP Server** (read-only) has been implemented so that the user's Telegram archive isn't confined to the bot and can be connected to other AI tools (Claude, Cursor, …). It works with JSON-RPC 2.0 over stdio and is written using only the standard library (no new dependencies).
