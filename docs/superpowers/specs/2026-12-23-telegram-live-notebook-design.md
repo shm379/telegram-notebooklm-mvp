@@ -302,3 +302,56 @@ in `warnings` by title and skipped; it is not removed automatically.
 Exact stop-word lists, the wording of tool descriptions and bot replies,
 module-internal helper names, and how the fake Telethon client is shaped in
 tests.
+
+## Amendments after the builder check
+
+A reviewer read this document against the code before planning. These are the
+resulting decisions; where they differ from the text above, they win. All were
+settled by the implementer (none needed the owner).
+
+1. **Locators, not only links.** Private chats, basic groups and Saved Messages
+   have no `t.me` link. Every passage and result therefore carries `chat_id`
+   and `message_id` and the source title, plus `url` when Telegram has a link.
+   The anti-goal reads: no answer without a locator for the message it came
+   from.
+2. **No resolve requests at search time.** `live_sources` also stores
+   `peer_type` (`user`, `chat`, `channel`, `self`), `bare_id` and the peer's
+   `access_hash` for the owning account. Searches build the input peer from
+   the row, so a cold client (every bot command, every server restart) does
+   not call `contacts.ResolveUsername` once per source, which Telegram limits
+   tightly. The access hash is a pointer detail, not message content. A source
+   whose stored peer no longer opens is skipped with a warning.
+3. **FloodWait.** Telethon itself sleeps through any wait up to its
+   `flood_sleep_threshold` (60 s by default), so those never reach our code.
+   For the duration of a live search the client's threshold is lowered to
+   `live_floodwait_seconds` (15) and restored afterwards: short waits are still
+   slept through by Telethon, longer ones surface, stop the fan-out, and the
+   partial result is returned with the warning. There is no retry logic of our
+   own.
+4. **A chat that is both live and indexed** is searched through the index
+   only; the live fan-out skips it. Live and indexed results are not merged
+   into one ranking (their scores are not comparable): each origin contributes
+   up to `top_k`, live first.
+5. **`source` aliases.** `inbox`, `notes` and `forwarded` mean the indexed
+   inbox, as before. `saved` and `me` now mean the account's Saved Messages,
+   read live, because that is where notes go by default.
+6. **`answer_with="server"`** is refused only when the configured provider
+   needs a key that is not set. With the default local provider the request is
+   attempted and the provider's own error is returned if it is unreachable.
+7. **A transcription still pending after the wait** is returned as `pending`
+   and not cached. Calling the tool again asks Telegram again, which returns
+   the finished text. There is no persistent update listener.
+8. **`notebook_summarize` with no `source`** draws from all live sources:
+   `limit` is the total, split evenly with a floor of 5 messages per source;
+   sources beyond `limit // 5` are left out and named in a warning.
+9. **One import worker per database.** The bot and the MCP server can share a
+   database file, and each starts a job worker that requeues "running" jobs at
+   startup, so two processes can run one import twice and pay for it twice.
+   The server skips its worker when `NOTEBOOK_JOB_WORKER=0`; the compose file
+   sets that for the `mcp` service, since the `bot` service already runs one.
+   Compose also gives every service the same `SECRETS_KEY`, without which the
+   bot cannot read sessions the server stored.
+10. The reply field is Telethon's `trial_remains_until_date`.
+11. Dependencies: `mcp>=1.26.0,<2` (2.x renamed the server class the code is
+    written against), `cryptography>=42`, `python-multipart>=0.0.9` (form
+    parsing for the login pages) — the pins the upstream project runs on.

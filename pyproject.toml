@@ -10,6 +10,10 @@ dependencies = [
   "python-dotenv>=1.0.1",
   "telethon>=1.39.0",
   "telegramify-markdown>=1.2.0",
+  # MCP server (server.py + app/). mcp 2.x renamed the server class it uses.
+  "mcp>=1.26.0,<2",
+  "cryptography>=42.0",
+  "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]
@@ -30,7 +34,8 @@ packages = ["src/telegram_notebook"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# "." makes the MCP server package (app/, server.py) importable in tests.
+pythonpath = ["src", "."]
 
 [tool.ruff]
 line-length = 140
@@ -43,3 +48,10 @@ ignore = [
   "E501",  # line length is enforced loosely; long SQL/HTML strings are fine
   "B008",  # function calls in argument defaults (not used in a harmful way here)
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# app/ and server.py are a snapshot of the upstream project and are kept
+# comparable with it file by file, so the purely stylistic rule families are
+# not applied there. Real errors (E, F, B) still are.
+"app/*" = ["UP", "I"]
+"server.py" = ["UP", "I"]

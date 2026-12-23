@@ -24,7 +24,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint (ruff)
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ app/ server.py
 
       - name: Test (pytest)
         run: pytest -q
