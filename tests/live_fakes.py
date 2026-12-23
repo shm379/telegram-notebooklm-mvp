@@ -182,6 +182,21 @@ class FakeLiveClient:
     async def get_me(self):
         return self.me
 
+    async def get_entity(self, ref):
+        """Resolve ``"me"``, ``"@username"`` or a numeric id, as Telethon's get_entity does."""
+        self.calls.append(("resolve", ref))
+        if ref == "me":
+            return self.me
+        for entity, _messages in self.chats.values():
+            if isinstance(ref, str) and ref.startswith("@") and getattr(entity, "username", None) == ref[1:]:
+                return entity
+            if isinstance(ref, int) and ref in (entity.id, -entity.id, -(1_000_000_000_000 + entity.id)):
+                return entity
+        raise ValueError(f"Cannot find any entity corresponding to {ref!r}")
+
+    async def get_dialogs(self, limit=None):
+        return []
+
     # ``async with client:`` as the bot uses it.
     async def __aenter__(self):
         return self
