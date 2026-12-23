@@ -116,6 +116,10 @@ class SearchService:
         top_k: int = 5,
         vertex_config: dict[str, Any] | None = None,
     ) -> list[SearchResult]:
+        # A notebook that only has live sources has nothing indexed. Answer
+        # before the query is embedded, so it never pays for an embedding.
+        if not self.repository.list_channels(owner_id=owner_id):
+            return []
         if not self.embeddings.enabled:
             rows = self.repository.keyword_candidates(owner_id=owner_id, query=query, top_k=top_k, channel_url=channel_url, tag=tag)
             return [SearchResult(score=1.0, **r) for r in rows]

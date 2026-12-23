@@ -6,6 +6,12 @@ who talks to the bot share one archive. Heavy work (downloads, transcription,
 embeddings) runs off the event loop: imports go through the package's JobWorker
 thread with a dedicated Telethon connection built from the user's stored
 session, and search/LLM calls are pushed to worker threads.
+
+A notebook has two kinds of source. A *live* source is only a pointer to a
+chat: it is read from Telegram at question time through Telegram's own search,
+nothing is copied, and no AI service is called. An *indexed* source is imported
+and embedded by the pipeline above. Live is the default because it costs
+nothing to keep; indexing is opt-in for chats that need semantic search.
 """
 import asyncio
 import contextlib
@@ -46,6 +52,9 @@ from telegram_notebook.embeddings import EmbeddingService  # noqa: E402
 from telegram_notebook.export import build_markdown_export  # noqa: E402
 from telegram_notebook.extraction import ExtractionService  # noqa: E402
 from telegram_notebook.jobs import JobWorker  # noqa: E402
+from telegram_notebook.live import LiveNotebook  # noqa: E402
+from telegram_notebook.live_query import hashtag  # noqa: E402
+from telegram_notebook.live_telegram import SourceInfo  # noqa: E402
 from telegram_notebook.llm import generate_text  # noqa: E402
 from telegram_notebook.pipeline import FORWARDED_INBOX_URL, IngestionPipeline  # noqa: E402
 from telegram_notebook.recent import recent_rows  # noqa: E402
@@ -54,7 +63,7 @@ from telegram_notebook.timeline import build_timeline  # noqa: E402
 from telegram_notebook.transcription import TranscriptionService  # noqa: E402
 
 from .db import Database, get_db  # noqa: E402
-from .tg import ClientPool, chat_id_of, resolve  # noqa: E402
+from .tg import ClientPool, chat_id_of, guarded, parse_datetime, resolve  # noqa: E402
 
 log = logging.getLogger("telegram_mcp.notebook")
 
@@ -64,13 +73,21 @@ def _now() -> str:
 
 
 class Notebook:
-    def __init__(self, db: Optional[Database] = None, pool: Optional[ClientPool] = None):
+    def __init__(self, db: Optional[Database] = None, pool: Optional[ClientPool] = None,
+                 repository: Optional[Repository] = None):
         self._db = db
         self.pool = pool
         self.settings = get_settings()
-        self.repo = Repository(connect(self.settings.db_path))
+        self.repo = repository or Repository(connect(self.settings.db_path))
         self.repo.init()
         self.worker = JobWorker(self.repo, self._run_job)
+        # Sources that are read from Telegram at question time (nothing copied).
+        self.live = LiveNotebook(
+            self.repo,
+            max_calls=self.settings.live_max_calls,
+            cache_seconds=self.settings.live_cache_seconds,
+            floodwait_seconds=self.settings.live_floodwait_seconds,
+        )
         self._started = False
 
     @property
@@ -79,12 +96,19 @@ class Notebook:
 
     # ---- lifecycle ----------------------------------------------------------
     def start(self) -> None:
-        if not self._started:
-            self._started = True
+        if self._started:
+            return
+        self._started = True
+        # One import worker per database. A worker requeues every job it finds
+        # "running" when it starts, so a second process on the same database
+        # restarts the first one's import and it runs (and is paid for) twice.
+        # Set NOTEBOOK_JOB_WORKER=0 here when the bot shares this database: it
+        # already runs a worker, and picks up jobs queued from this server.
+        if config._bool("NOTEBOOK_JOB_WORKER", True):
             self.worker.start()
 
     def stop(self) -> None:
-        if self._started:
+        if self._started and self.worker.is_alive():
             self.worker.stop()
 
     # ---- identity -----------------------------------------------------------
@@ -227,12 +251,27 @@ class Notebook:
 # --------------------------------------------------------------------------------
 # Source reference normalisation
 # --------------------------------------------------------------------------------
+#: Names for the indexed inbox (notes stored in the database). "saved" and "me"
+#: are deliberately not here: they mean the account's Saved Messages, read live.
+INDEX_INBOX_ALIASES = ("inbox", "notes", "forwarded")
+
+ASK_INSTRUCTIONS = ("Answer using only the numbered passages. Cite each claim as [n]. "
+                    "If they do not contain the answer, say so.")
+SUMMARY_INSTRUCTIONS = "Write a structured summary of these items only. Do not add anything that is not in them."
+TELEGRAM_MESSAGE_LIMIT = 4096
+
+
+def _clip(text: Optional[str], limit: int) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def source_ref(value: Optional[str]) -> Optional[str]:
     """Map a chat reference to the canonical source URL used in the archive."""
     if not value:
         return None
     v = value.strip()
-    if v.lower() in ("inbox", "notes", "forwarded", "saved"):
+    if v.lower() in INDEX_INBOX_ALIASES:
         return FORWARDED_INBOX_URL
     if v.startswith(("https://", "http://", "telegram://", "inbox://", "backup://")):
         return v.rstrip("/")
@@ -261,8 +300,19 @@ def _ser_results(results) -> list[dict]:
 def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
     from .tools import _err, _ok, content_hash, current_user_id, entry, tool
 
-    Source = Annotated[Optional[str], Field(description="Restrict to one source: @username, chat id, t.me link, "
-                                                        "the stored source URL, or 'inbox' for saved notes.")]
+    Source = Annotated[Optional[str], Field(description="Restrict to one chat: @username, chat id, t.me link, "
+                                                        "'me' for Saved Messages, the stored source URL, or "
+                                                        "'inbox' for notes kept in the index. The chat does not "
+                                                        "have to be a notebook source.")]
+    Keywords = Annotated[Optional[list[str]], Field(
+        max_length=6,
+        description="Extra phrases to search for: synonyms, other spellings, the same idea in another "
+                    "language. Telegram search is by word, not by meaning, so supply these yourself.")]
+    Scope = Annotated[str, Field(description="'notebook' = the notebook's sources (default). "
+                                             "'all_chats' = every chat of the account, live.")]
+    AnswerWith = Annotated[str, Field(description="'caller' (default) = you write it from the returned material, "
+                                                  "which costs the server nothing. 'server' = the server's "
+                                                  "own LLM writes it.")]
     Tag = Annotated[Optional[str], Field(description="Restrict to items carrying this tag.")]
     Account = Annotated[Optional[str], Field(
         description="Which of YOUR connected Telegram accounts this notebook belongs to: a 1-based "
@@ -278,13 +328,127 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
         """
         return nb.owner_id(current_user_id())
 
+    async def route(oid: int, source: Optional[str]):
+        """Which engine a `source` argument belongs to.
+
+        ("both", None)        no source: the notebook as a whole
+        ("index", url)        an indexed source, searched in the database
+        ("live", [source])    any other chat, read from Telegram (in the notebook or not)
+        """
+        indexed = {c["channel_url"] for c in await asyncio.to_thread(nb.repo.list_channels, owner_id=oid)}
+        if not source or not source.strip():
+            return "both", None, indexed
+        ref = source_ref(source)
+        if source.strip().lower() in INDEX_INBOX_ALIASES or ref in indexed:
+            return "index", ref, indexed
+        ent = await resolve(await entry(), source)
+        canonical = canonical_source(ent)
+        if canonical in indexed:
+            return "index", canonical, indexed
+        return "live", [SourceInfo.from_entity(ent)], indexed
+
+    async def gather(oid: int, user, query: str, *, keywords, source, tag, top_k, scope, since=None, until=None,
+                     context=0):
+        """Search both kinds of source. Returns (live hits, indexed results, warnings, note)."""
+        if scope not in ("notebook", "all_chats"):
+            raise ValueError("scope must be 'notebook' or 'all_chats'.")
+        kind, target, indexed = await route(oid, source)
+        live_hits, index_results, warnings, note = [], [], [], None
+        has_live = bool(await asyncio.to_thread(nb.live.list_sources, owner_id=oid))
+        if kind == "live" or (kind == "both" and (scope == "all_chats" or has_live)):
+            en = await entry()
+            found = await nb.live.search(
+                en.client, owner_id=oid, query=query, extra=keywords, sources=target if kind == "live" else None,
+                scope=scope, tag=tag, top_k=top_k, since=parse_datetime(since), until=parse_datetime(until),
+                context=context)
+            live_hits, warnings = found.hits, list(found.warnings)
+        # Nothing indexed means nothing to search there, and no reason to build
+        # the embedding service, let alone embed the query.
+        if indexed and (kind == "index" or (kind == "both" and scope == "notebook")):
+            index_results = await asyncio.to_thread(
+                nb.search(user).search, owner_id=oid, query=query,
+                channel_url=target if kind == "index" else None, tag=tag, top_k=top_k)
+        if kind == "both" and scope == "notebook" and not has_live and not indexed:
+            note = ("This notebook has no sources yet. Add a chat with notebook_add_source, "
+                    "or pass scope='all_chats' to search every chat of the account.")
+        return live_hits, index_results, warnings, note
+
+    def passages(live_hits, index_results, limit: int = 3000) -> list[dict]:
+        """Numbered material for an answer: live hits first, then indexed ones."""
+        out: list[dict] = []
+        for hit in live_hits:
+            p = {"n": len(out) + 1, "origin": "telegram_live", "source": hit.source_title, "chat_id": hit.chat_id,
+                 "message_id": hit.message_id, "date": hit.date, "sender": hit.sender, "url": hit.url,
+                 "text": _clip(hit.text, limit)}
+            if hit.context:
+                p["context"] = hit.context
+            out.append(p)
+        for r in index_results:
+            out.append({"n": len(out) + 1, "origin": "index", "source": r.channel_title or r.channel_url,
+                        "url": r.message_url, "text": _clip(r.chunk_text, limit)})
+        return out
+
+    @tool("notebook_add_source", title="Add notebook source", idempotent=True)
+    async def notebook_add_source(
+        chat: Annotated[str, Field(description="@username, chat id, t.me link, or 'me' for Saved Messages.")],
+        mode: Annotated[str, Field(description="'live' (default) = keep only a pointer; the chat is read from "
+                                               "Telegram when you ask, nothing is copied, nothing is spent. "
+                                               "'index' = import and embed it for semantic search (uses AI).")] = "live",
+        limit: Annotated[Optional[int], Field(ge=1, description="index mode only: newest N messages.")] = None,
+        account: Account = None) -> str:
+        """Attach a chat to the notebook so notebook_search / notebook_ask cover it. Live sources are
+        searched with Telegram's own search at question time; they work immediately and cost the
+        server nothing. Use mode='index' only for a chat that needs search by meaning."""
+        en = await entry()
+        ent = await resolve(en, chat)
+        oid = owner()
+        if mode == "live":
+            info = nb.live.add_source(owner_id=oid, entity=ent)
+            return _ok({"source": {**info.to_dict(), "mode": "live"},
+                        "note": "Nothing was copied. This chat is read from Telegram when you search or ask."})
+        if mode == "index":
+            src = canonical_source(ent)
+            job_id = nb.queue_import(oid, src, limit)
+            return _ok({"job_id": job_id, "source": src, "mode": "index", "status": "queued",
+                        "hint": "Check progress with notebook_import_jobs; search works as soon as items land."})
+        return _err("mode must be 'live' or 'index'.")
+
+    @tool("notebook_transcribe", title="Transcribe voice message", idempotent=True)
+    async def notebook_transcribe(
+        chat: Annotated[str, Field(description="Chat the message is in.")],
+        message_id: Annotated[int, Field(description="Id of a voice message or video note.")],
+        account: Account = None) -> str:
+        """Turn a voice message or round video note into text with Telegram's own transcription (no
+        server-side AI). The text is kept, so asking again is free and notebook_search can find it.
+        Accounts without Telegram Premium have a small weekly quota; the reply says what is left."""
+        en = await entry()
+        ent = await resolve(en, chat)
+        out = await nb.live.transcribe(en.client, owner_id=owner(), source=SourceInfo.from_entity(ent),
+                                       message_id=message_id)
+        status = out["status"]
+        if status == "not_found":
+            return _err(f"Message {message_id} was not found in that chat.")
+        if status == "not_voice":
+            return _err("Telegram only transcribes voice messages and video notes; this message is neither.")
+        if status == "failed":
+            return _err(f"Telegram could not transcribe this message ({out['error']}).")
+        payload = {k: out[k] for k in ("status", "text", "cached", "trial_remains_num", "trial_remains_until_date")}
+        if status == "pending":
+            payload["note"] = "Telegram is still transcribing. Call again in a few seconds."
+        elif status == "premium_required":
+            payload["note"] = ("This account's free Telegram transcription quota is used up. It resets weekly; "
+                               "Telegram Premium removes the limit.")
+        return _ok(payload)
+
     @tool("notebook_import_chat", title="Import chat into notebook", idempotent=True)
     async def notebook_import_chat(
         chat: Annotated[str, Field(description="@username, chat id, or t.me link of the channel/group/chat to index.")],
         limit: Annotated[Optional[int], Field(ge=1, description="Only the newest N messages; omit for the whole history.")] = None,
         wait: Annotated[bool, Field(description="True = run now and return stats (use for small limits, <= 200). "
                                                 "False = queue a resumable background job and return its id.")] = False, account: Account = None) -> str:
-        """Index a Telegram chat into the account's private notebook: every message's text plus
+        """Import and index a chat (the paid path: uses AI for embeddings and media). Prefer
+        notebook_add_source, which reads the chat live from Telegram and costs nothing, unless the
+        chat needs search by meaning. Indexes every message's text plus
         media turned into text (audio/video transcribed, images/PDF OCR'd when a Gemini key is set,
         DOCX/XLSX parsed). Afterwards use notebook_search / notebook_ask on it. Re-importing is
         incremental (already-indexed items are skipped)."""
@@ -338,81 +502,192 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
             skipped += 0 if ok else 1
         return _ok({"indexed": added, "skipped": skipped})
 
-    @tool("notebook_save_note", title="Save note", idempotent=True)
+    # Not idempotent: with the default store it sends a message, and a client
+    # that retries an idempotent tool would post the note twice.
+    @tool("notebook_save_note", title="Save note")
     async def notebook_save_note(
         text: Annotated[str, Field(min_length=1, description="Text to remember.")],
         title: Annotated[Optional[str], Field(description="Short label for the note.")] = None,
-        url: Annotated[Optional[str], Field(description="Optional link to attach as the note's source.")] = None, account: Account = None) -> str:
-        """Store free text (a summary, a decision, a fact) in the notebook's inbox so later
-        searches and questions can find it."""
+        url: Annotated[Optional[str], Field(description="Optional link to attach as the note's source.")] = None,
+        tags: Annotated[Optional[list[str]], Field(max_length=10, description="Tags; written as #hashtags.")] = None,
+        store: Annotated[str, Field(description="'telegram' (default) = send it to your own Saved Messages, where "
+                                                "Telegram keeps it. 'index' = keep it in the server's index.")] = "telegram",
+        account: Account = None) -> str:
+        """Remember free text (a summary, a decision, a fact) so later searches and questions find it.
+        By default the note is sent as a message to the account's own Saved Messages, tagged
+        #notebook, and Saved Messages becomes a live source of the notebook."""
         oid = owner()
-        key = content_hash("note", text)
-        ok = await nb.add_text(oid, source_label=title or "Note", text=text, key=key, url=url, date=_now())
-        return _ok({"saved": ok, "note": None if ok else "An identical note already exists."})
+        if store == "index":
+            key = content_hash("note", text)
+            ok = await nb.add_text(oid, source_label=title or "Note", text=text, key=key, url=url, date=_now())
+            return _ok({"saved": ok, "store": "index", "note": None if ok else "An identical note already exists."})
+        if store != "telegram":
+            return _err("store must be 'telegram' or 'index'.")
+        hashtags = ["#notebook"] + [h for h in (hashtag(t) for t in tags or []) if h]
+        body = "\n".join(part for part in (title, text, url, " ".join(hashtags)) if part)
+        if len(body) > TELEGRAM_MESSAGE_LIMIT:
+            return _err(f"The note is {len(body)} characters; one Telegram message holds {TELEGRAM_MESSAGE_LIMIT}. "
+                        "Shorten it, or pass store='index'.")
+        en = await entry()
+        msg = await guarded(en, lambda: en.client.send_message("me", body, parse_mode=None, link_preview=False))
+        nb.live.add_source(owner_id=oid, entity=await en.client.get_me())
+        # A search made a moment ago may be cached as "nothing found"; the note
+        # just written has to be findable by the very next one.
+        nb.live.forget(owner_id=oid)
+        return _ok({"saved": True, "store": "telegram", "message_id": getattr(msg, "id", None), "hashtags": hashtags,
+                    "note": "Sent to your Saved Messages. Nothing is stored on the server."})
 
     @tool("notebook_sources", title="Notebook sources", read_only=True, idempotent=True)
     async def notebook_sources(account: Account = None) -> str:
-        """List the sources (chats/channels, saved notes inbox) indexed in the notebook."""
-        rows = await asyncio.to_thread(nb.repo.list_channels, owner_id=owner())
+        """List the notebook's sources. mode 'live' = read from Telegram when you ask (nothing
+        copied); mode 'index' = imported and embedded (chats, and the 'inbox' of indexed notes)."""
+        oid = owner()
+        indexed = await asyncio.to_thread(nb.repo.list_channels, owner_id=oid)
+        live = await asyncio.to_thread(nb.live.list_sources, owner_id=oid)
+        rows = [{**s.to_dict(), "mode": "live"} for s in live] + [{**r, "mode": "index"} for r in indexed]
         return _ok({"count": len(rows), "sources": rows})
 
     @tool("notebook_delete_source", title="Delete source", destructive=True, idempotent=True)
     async def notebook_delete_source(source: Annotated[str, Field(description="Source to remove (see notebook_sources).")], account: Account = None) -> str:
-        """Remove a source and everything indexed from it. IRREVERSIBLE (re-import to rebuild)."""
-        ok = await asyncio.to_thread(nb.repo.delete_channel_data, owner_id=owner(), channel_url=source_ref(source))
-        return _ok({"deleted": ok}) if ok else _err("Source not found.")
+        """Remove a source from the notebook. For a live source this only forgets the pointer;
+        nothing is deleted in Telegram. For an indexed source it deletes everything indexed from
+        it, which is IRREVERSIBLE (re-import to rebuild)."""
+        oid = owner()
+        live = await asyncio.to_thread(nb.live.match_source, owner_id=oid, name=source)
+        if live is not None:
+            await asyncio.to_thread(nb.live.remove_source, owner_id=oid, chat_id=live.chat_id)
+            return _ok({"deleted": True, "mode": "live", "note": "Only the pointer was removed; nothing changed in Telegram."})
+        ok = await asyncio.to_thread(nb.repo.delete_channel_data, owner_id=oid, channel_url=source_ref(source))
+        return _ok({"deleted": ok, "mode": "index"}) if ok else _err("Source not found.")
 
     @tool("notebook_search", title="Search notebook", read_only=True, idempotent=True)
     async def notebook_search(
         query: Annotated[str, Field(min_length=1)],
+        keywords: Keywords = None,
         source: Source = None,
         tag: Tag = None,
-        top_k: Annotated[int, Field(ge=1, le=30)] = 8, account: Account = None) -> str:
-        """Semantic + keyword search over everything indexed in the notebook. Returns matching
-        passages with their source and message link."""
+        top_k: Annotated[int, Field(ge=1, le=30)] = 8,
+        scope: Scope = "notebook",
+        since: Annotated[Optional[str], Field(description="Live results only: ISO date, nothing older.")] = None,
+        until: Annotated[Optional[str], Field(description="Live results only: ISO date, nothing newer.")] = None,
+        context: Annotated[int, Field(ge=0, le=5, description="Neighbouring messages to attach to each live hit.")] = 0,
+        text_limit: Annotated[int, Field(ge=100, le=8000, description="Truncate each text to this many characters.")] = 1200,
+        account: Account = None) -> str:
+        """Search the notebook. Live sources are searched with Telegram's own search (by word: pass
+        synonyms in `keywords`); indexed sources by meaning. Each result says where it came from
+        (`origin`) and carries its chat id, message id and link. Up to top_k results per origin,
+        live first. `tag` matches a #hashtag in live sources and a tag in indexed ones."""
         oid = owner()
-        user = nb.bot_user(oid)
-        res = await asyncio.to_thread(nb.search(user).search, owner_id=oid, query=query,
-                                      channel_url=source_ref(source), tag=tag, top_k=top_k)
-        return _ok({"count": len(res), "results": _ser_results(res)})
+        live_hits, index_results, warnings, note = await gather(
+            oid, nb.bot_user(oid), query, keywords=keywords, source=source, tag=tag, top_k=top_k, scope=scope,
+            since=since, until=until, context=context)
+        results = []
+        for hit in live_hits:
+            row = hit.to_dict()
+            row["text"] = _clip(row["text"], text_limit)
+            results.append(row)
+        for r in index_results:
+            row = {**r.to_dict(), "origin": "index"}
+            row["chunk_text"] = _clip(row.get("chunk_text"), text_limit)
+            results.append(row)
+        payload = {"count": len(results), "results": results}
+        if warnings:
+            payload["warnings"] = warnings
+        if note:
+            payload["note"] = note
+        return _ok(payload)
 
     @tool("notebook_ask", title="Ask notebook", read_only=True, idempotent=True)
     async def notebook_ask(
         question: Annotated[str, Field(min_length=1)],
+        keywords: Keywords = None,
         source: Source = None,
         tag: Tag = None,
-        top_k: Annotated[int, Field(ge=1, le=20)] = 6, account: Account = None) -> str:
-        """Answer a question from the notebook's indexed Telegram content using the server's LLM,
-        grounded with numbered citations [n] that map to the returned sources. If you (the
-        caller) are already a capable model, notebook_search + your own reasoning is cheaper."""
+        top_k: Annotated[int, Field(ge=1, le=20)] = 6,
+        scope: Scope = "notebook",
+        answer_with: AnswerWith = "caller",
+        account: Account = None) -> str:
+        """Get the material to answer a question from the notebook: numbered passages [1]..[n], each
+        with its source, date, sender and link, plus instructions. By default YOU write the answer
+        from them, citing [n]. Pass answer_with='server' to have the server's LLM write it instead.
+        Telegram search is by word, so pass synonyms and other spellings in `keywords`."""
+        if answer_with not in ("caller", "server"):
+            return _err("answer_with must be 'caller' or 'server'.")
         oid = owner()
         user = nb.bot_user(oid)
-        if not nb.llm_available(user):
-            return _err("No LLM configured on the server (set LLM_PROVIDER / API key). Use notebook_search instead.")
+        if answer_with == "server" and not nb.llm_available(user):
+            return _err("No LLM is configured on the server, so answer_with='server' is unavailable. "
+                        "Use answer_with='caller' (the default) and write the answer from the passages.")
+        live_hits, index_results, warnings, note = await gather(
+            oid, user, question, keywords=keywords, source=source, tag=tag, top_k=top_k, scope=scope, context=None)
+        found = passages(live_hits, index_results)
+        payload: dict = {"answer": None, "answer_with": answer_with, "passages": found}
+        if warnings:
+            payload["warnings"] = warnings
+        if not found:
+            payload["note"] = note or "Nothing relevant was found. Try other words in `keywords`, or another source."
+            return _ok(payload)
+        if answer_with == "caller":
+            payload["instructions"] = ASK_INSTRUCTIONS
+            return _ok(payload)
+        results = [hit.to_search_result(with_context=True) for hit in live_hits] + list(index_results)
         svc = nb.search(user)
-        res = await asyncio.to_thread(svc.search, owner_id=oid, query=question, channel_url=source_ref(source),
-                                      tag=tag, top_k=top_k)
-        if not res:
-            return _ok({"answer": None, "sources": [], "note": "Nothing relevant indexed yet. Import a chat first."})
-        answer = await asyncio.to_thread(lambda: svc.generate_answer(query=question, results=res, **nb.llm_kwargs(user)))
-        return _ok({"answer": answer, "cited": citations.cited_indices(answer, len(res)),
-                    "sources": _ser_results(res)})
+        answer = await asyncio.to_thread(lambda: svc.generate_answer(query=question, results=results, **nb.llm_kwargs(user)))
+        payload.update({"answer": answer, "cited": citations.cited_indices(answer, len(results))})
+        return _ok(payload)
 
     @tool("notebook_summarize", title="Summarize", read_only=True, idempotent=True)
-    async def notebook_summarize(source: Source = None, tag: Tag = None, account: Account = None) -> str:
-        """LLM summary of the whole notebook, one source, or one tag."""
+    async def notebook_summarize(
+        source: Source = None,
+        tag: Tag = None,
+        answer_with: AnswerWith = "caller",
+        limit: Annotated[int, Field(ge=5, le=300, description="How many items to draw on, in total.")] = 60,
+        account: Account = None) -> str:
+        """Get the material for a summary of the notebook, one source, or one tag. Live sources
+        contribute their newest messages, read from Telegram (or, with `tag`, the messages
+        carrying that #hashtag); indexed sources contribute stored items. By default YOU write
+        the summary from the returned items; answer_with='server' has the server's LLM write it."""
+        if answer_with not in ("caller", "server"):
+            return _err("answer_with must be 'caller' or 'server'.")
         oid = owner()
         user = nb.bot_user(oid)
-        if not nb.llm_available(user):
-            return _err("No LLM configured on the server.")
-        items = await asyncio.to_thread(nb.repo.summary_items, owner_id=oid, channel_url=source_ref(source), tag=tag)
+        if answer_with == "server" and not nb.llm_available(user):
+            return _err("No LLM is configured on the server, so answer_with='server' is unavailable. "
+                        "Use answer_with='caller' (the default).")
+        kind, target, indexed = await route(oid, source)
+        items: list[dict] = []
+        warnings: list[str] = []
+        chosen = target if kind == "live" else None
+        if kind == "live" or (kind == "both" and await asyncio.to_thread(nb.live.list_sources, owner_id=oid)):
+            en = await entry()
+            if tag:
+                found = await nb.live.search(en.client, owner_id=oid, query="", tag=tag, sources=chosen, top_k=limit)
+            else:
+                found = await nb.live.recent(en.client, owner_id=oid, sources=chosen, limit=limit)
+            warnings += found.warnings
+            items += [{"channel_title": h.source_title, "text": h.text, "message_url": h.url, "date": h.date}
+                      for h in found.hits]
+        if indexed and kind in ("index", "both"):
+            items += await asyncio.to_thread(
+                nb.repo.summary_items, owner_id=oid, channel_url=target if kind == "index" else None, tag=tag, limit=limit)
         label = tag or source or "the whole notebook"
-        text = await asyncio.to_thread(lambda: nb.search(user).summarize(scope_label=label, items=items, **nb.llm_kwargs(user)))
-        return _ok({"scope": label, "items": len(items), "summary": text})
+        payload: dict = {"scope": label, "answer_with": answer_with, "summary": None, "items_count": len(items)}
+        if warnings:
+            payload["warnings"] = warnings
+        if answer_with == "server":
+            payload["summary"] = await asyncio.to_thread(
+                lambda: nb.search(user).summarize(scope_label=label, items=items, **nb.llm_kwargs(user)))
+            return _ok(payload)
+        payload["items"] = [
+            {"n": n, "source": item.get("channel_title") or item.get("channel_url"), "date": item.get("date"),
+             "url": item.get("message_url"), "text": _clip(item.get("text"), 1500)}
+            for n, item in enumerate(items, 1)]
+        payload["instructions"] = SUMMARY_INSTRUCTIONS
+        return _ok(payload)
 
     @tool("notebook_topics", title="Topics", read_only=True, idempotent=True)
     async def notebook_topics(source: Source = None, tag: Tag = None, account: Account = None) -> str:
-        """Cluster indexed content into topics (offline, from stored embeddings)."""
+        """Cluster indexed content into topics (offline, from stored embeddings). Indexed sources only."""
         oid = owner()
         user = nb.bot_user(oid)
         items = await asyncio.to_thread(nb.repo.chunks_with_embeddings, owner_id=oid, channel_url=source_ref(source), tag=tag)
@@ -431,18 +706,22 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
     async def notebook_timeline(
         source: Source = None, tag: Tag = None,
         granularity: Annotated[str, Field(description="'month' or 'day'.")] = "month", account: Account = None) -> str:
-        """How many items were archived per month/day."""
+        """How many items were indexed per month/day. Indexed sources only."""
         items = await asyncio.to_thread(nb.repo.timeline_items, owner_id=owner(), channel_url=source_ref(source), tag=tag)
         return _ok({"periods": build_timeline(items, granularity="day" if granularity == "day" else "month")})
 
     @tool("notebook_stats", title="Notebook stats", read_only=True, idempotent=True)
     async def notebook_stats(account: Account = None) -> str:
-        """Overview of the notebook: items, sources, tags, media types, date range."""
-        return _ok({"stats": await asyncio.to_thread(nb.repo.archive_stats, owner_id=owner())})
+        """Overview of the notebook: indexed items, sources, tags, media types, date range, and
+        how many live sources it has."""
+        oid = owner()
+        stats = await asyncio.to_thread(nb.repo.archive_stats, owner_id=oid)
+        stats["live_sources"] = len(await asyncio.to_thread(nb.live.list_sources, owner_id=oid))
+        return _ok({"stats": stats})
 
     @tool("notebook_recent", title="Recent items", read_only=True, idempotent=True)
     async def notebook_recent(limit: Annotated[int, Field(ge=1, le=100)] = 15, account: Account = None) -> str:
-        """Most recently indexed items."""
+        """Most recently indexed items. For a live source read the chat with telegram_get_messages."""
         items = await asyncio.to_thread(nb.repo.timeline_items, owner_id=owner(), limit=limit)
         return _ok({"items": recent_rows(items, limit=limit)})
 
@@ -456,7 +735,7 @@ def register_tools(mcp, nb: Notebook, pool: ClientPool) -> None:
     async def notebook_export(
         source: Source = None, tag: Tag = None,
         max_chars: Annotated[int, Field(ge=1000, le=400_000)] = 60_000, account: Account = None) -> str:
-        """Export indexed content as Markdown (truncated to max_chars)."""
+        """Export indexed content as Markdown (truncated to max_chars). Indexed sources only."""
         items = await asyncio.to_thread(nb.repo.summary_items, owner_id=owner(), channel_url=source_ref(source), tag=tag, limit=2000)
         md = build_markdown_export(tag or source or "notebook", items, generated_at=_now())
         return _ok({"items": len(items), "markdown": md[:max_chars], "truncated": len(md) > max_chars})

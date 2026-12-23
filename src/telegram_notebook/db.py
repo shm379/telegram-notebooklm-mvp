@@ -9,6 +9,7 @@ from typing import Any
 from .crypto import decrypt as _decrypt
 from .crypto import encrypt as _encrypt
 from .keyword_search import query_terms
+from .live_query import contains as _contains
 
 # Columns holding secrets that are encrypted at rest (see crypto.py).
 _BOT_USER_SECRETS = ("api_hash", "session_string", "gemini_api_key")
@@ -245,6 +246,40 @@ class Repository:
                         text TEXT,
                         message_date TEXT,
                         deleted_at TEXT
+                    )
+                """)
+                # Live sources: a pointer to a chat that is read from Telegram at
+                # question time. No message of a live source is ever copied here.
+                # peer_type/bare_id/access_hash let the chat be opened without
+                # asking Telegram to resolve it again.
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS live_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        owner_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL,
+                        ref TEXT,
+                        title TEXT,
+                        username TEXT,
+                        kind TEXT,
+                        peer_type TEXT,
+                        bare_id INTEGER,
+                        access_hash INTEGER,
+                        joined INTEGER DEFAULT 1,
+                        added_at TEXT,
+                        UNIQUE(owner_id, chat_id)
+                    )
+                """)
+                # Text of Telegram's own voice transcriptions, kept so an
+                # account's transcription quota is never spent twice on a message.
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS native_transcripts (
+                        owner_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL,
+                        text TEXT,
+                        message_date TEXT,
+                        created_at TEXT,
+                        PRIMARY KEY (owner_id, chat_id, message_id)
                     )
                 """)
                 self._ensure_channel_owner(conn)
@@ -1208,3 +1243,113 @@ self, *, bot_user_id: int, chat_id: int, username: str | None, first_name: str |
                 )
                 conn.commit()
                 return cur.rowcount
+
+    # ---- live sources (pointers only) and Telegram's own transcripts ----
+
+    def add_live_source(
+        self,
+        *,
+        owner_id: int,
+        chat_id: int,
+        ref: str,
+        title: str | None,
+        username: str | None,
+        kind: str,
+        peer_type: str,
+        bare_id: int,
+        access_hash: int | None,
+        joined: bool,
+        added_at: str,
+    ) -> int:
+        """Attach a chat to the owner's notebook as a pointer. Re-adding refreshes it in place."""
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("""
+                    INSERT INTO live_sources
+                        (owner_id, chat_id, ref, title, username, kind, peer_type, bare_id, access_hash, joined, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, chat_id) DO UPDATE SET
+                        ref=excluded.ref, title=excluded.title, username=excluded.username, kind=excluded.kind,
+                        peer_type=excluded.peer_type, bare_id=excluded.bare_id, access_hash=excluded.access_hash,
+                        joined=excluded.joined
+                """, (owner_id, chat_id, ref, title, username, kind, peer_type, bare_id, access_hash,
+                      1 if joined else 0, added_at))
+                row = conn.execute(
+                    "SELECT id FROM live_sources WHERE owner_id = ? AND chat_id = ?", (owner_id, chat_id)
+                ).fetchone()
+                conn.commit()
+                return int(row[0])
+
+    def list_live_sources(self, *, owner_id: int) -> list[dict[str, Any]]:
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT * FROM live_sources WHERE owner_id = ? ORDER BY id", (owner_id,)
+                ).fetchall()
+        out = [dict(r) for r in rows]
+        for row in out:
+            row["joined"] = bool(row["joined"])
+        return out
+
+    def remove_live_source(self, *, owner_id: int, chat_id: int) -> bool:
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                cur = conn.execute(
+                    "DELETE FROM live_sources WHERE owner_id = ? AND chat_id = ?", (owner_id, chat_id)
+                )
+                conn.commit()
+                return cur.rowcount > 0
+
+    def get_native_transcript(self, *, owner_id: int, chat_id: int, message_id: int) -> str | None:
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                row = conn.execute(
+                    "SELECT text FROM native_transcripts WHERE owner_id = ? AND chat_id = ? AND message_id = ?",
+                    (owner_id, chat_id, message_id),
+                ).fetchone()
+                return row[0] if row else None
+
+    def save_native_transcript(
+        self, *, owner_id: int, chat_id: int, message_id: int, text: str, message_date: str | None, created_at: str
+    ) -> None:
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("""
+                    INSERT INTO native_transcripts (owner_id, chat_id, message_id, text, message_date, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, chat_id, message_id) DO UPDATE SET
+                        text=excluded.text, message_date=excluded.message_date, created_at=excluded.created_at
+                """, (owner_id, chat_id, message_id, text, message_date, created_at))
+                conn.commit()
+
+    def search_native_transcripts(
+        self, *, owner_id: int, terms: list[str], chat_ids: list[int] | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Stored transcripts containing any of ``terms``, compared with spellings folded.
+
+        Telegram's search cannot see inside audio, so a voice message that was
+        transcribed once is only findable through this. The table holds one row
+        per transcribed message, small enough to scan in process.
+        """
+        wanted = [term for term in terms if term and term.lstrip("#").strip()]
+        if not wanted:
+            return []
+        with self.lock:
+            with sqlite3.connect(self.path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT chat_id, message_id, text, message_date, created_at FROM native_transcripts "
+                    "WHERE owner_id = ? ORDER BY created_at DESC",
+                    (owner_id,),
+                ).fetchall()
+        allowed = set(chat_ids) if chat_ids is not None else None
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if allowed is not None and row["chat_id"] not in allowed:
+                continue
+            if any(_contains(row["text"] or "", term) for term in wanted):
+                out.append(dict(row))
+                if len(out) >= limit:
+                    break
+        return out

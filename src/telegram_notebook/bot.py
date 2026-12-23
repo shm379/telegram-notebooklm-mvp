@@ -23,6 +23,7 @@ from .export import build_markdown_export
 from .extraction import ExtractionService
 from .formatting import to_telegram_markdown
 from .jobs import JobWorker
+from .live import LiveNotebook
 from .llm import generate_text
 from .logging_config import setup_logging
 from .media import route_media
@@ -44,6 +45,7 @@ from .telegram_backup import (
 from .telegram_client import (
     build_client_from_session_string,
     request_login_code,
+    resolve_entity,
     sign_in_with_code,
     sign_in_with_password,
 )
@@ -462,6 +464,8 @@ class NotebookBot:
             self._handle_cancel_job(chat_id, bot_user_id, text.removeprefix("/canceljob").strip())
         elif command == "/recent":
             self._handle_recent(chat_id, bot_user_id, text.removeprefix("/recent").strip())
+        elif command == "/live":
+            self._handle_live(chat_id, bot_user_id, text.removeprefix("/live").strip())
         elif command == "/sources":
             self._handle_sources(chat_id, bot_user_id)
         elif command == "/delete":
@@ -526,6 +530,7 @@ class NotebookBot:
             "/recent [n] — list your latest items\n"
             "/stats — an overview of your archive\n"
             "/sources — list indexed sources\n"
+            "/live add|list|remove &lt;chat&gt; — read a chat live from Telegram (nothing is copied)\n"
             "/delete &lt;channel_url&gt; — delete a source's data\n"
             "/cancel — cancel the current flow\n\n"
             "<b>Rules &amp; tags</b>\n"
@@ -994,19 +999,30 @@ class NotebookBot:
             return
         user = self.services.repository.get_bot_user(bot_user_id=bot_user_id)
         vertex_config = self._vertex_search_config(user)
+        live_results, warnings = self._live_results(user, bot_user_id, query, source, tag)
         try:
             results = self._search_service_for_user(user).search(
                 owner_id=bot_user_id, query=query, channel_url=source, tag=tag, top_k=5, vertex_config=vertex_config
             )
         except Exception:
             logger.exception("Search failed for user %s", bot_user_id)
-            self.services.api.send_message(chat_id=chat_id, text="Search failed. Please try again later.")
-            return
+            if not live_results:
+                self.services.api.send_message(chat_id=chat_id, text="Search failed. Please try again later.")
+                return
+            results = []
+        results = self._merge_results(live_results, list(results))
+        notes = "".join(f"\n\n⚠️ {html.escape(w)}" for w in warnings)
         if not results:
-            self.services.api.send_message(chat_id=chat_id, text="No results found.")
+            self.services.api.send_message(chat_id=chat_id, text=f"No results found.{notes}")
         else:
-            resp = [f"{r.channel_title}\n{r.chunk_text[:300]}\n{r.message_url}" for r in results]
-            self.services.api.send_message(chat_id=chat_id, text="\n\n".join(resp))
+            # The reply is sent as HTML, and this is text from arbitrary chats: escape it,
+            # or one "<" makes Telegram reject the whole message. A private chat or basic
+            # group has no message link: leave the line out.
+            resp = [
+                "\n".join(html.escape(p) for p in (r.channel_title, r.chunk_text[:300], r.message_url) if p)
+                for r in results
+            ]
+            self.services.api.send_message(chat_id=chat_id, text="\n\n".join(resp) + notes)
 
     def _ask_brain(self, chat_id: int, bot_user_id: int, query: str, source: str | None, tag: str | None = None) -> None:
         if not query:
@@ -1018,7 +1034,9 @@ class NotebookBot:
         self.services.api.send_message(chat_id=chat_id, text="AI Brain is thinking...")
         try:
             search_service = self._search_service_for_user(user)
-            results = search_service.search(owner_id=bot_user_id, query=query, channel_url=source, tag=tag, top_k=5, vertex_config=vertex_config)
+            live_results, live_warnings = self._live_results(user, bot_user_id, query, source, tag, with_context=True)
+            indexed = search_service.search(owner_id=bot_user_id, query=query, channel_url=source, tag=tag, top_k=5, vertex_config=vertex_config)
+            results = self._merge_results(live_results, list(indexed))
             answer = search_service.generate_answer(
                 query=query,
                 results=results,
@@ -1037,6 +1055,123 @@ class NotebookBot:
                 results, used or None, limit=None if used else 3, escape=html.escape,
             )
             self.services.api.send_message(chat_id=chat_id, text=f"<b>Sources:</b>\n{block}", disable_web_page_preview=True)
+        if live_warnings:
+            self.services.api.send_message(chat_id=chat_id, text="\n".join(f"⚠️ {html.escape(w)}" for w in live_warnings))
+
+    # ---- live sources: chats read from Telegram at question time, nothing copied ----
+
+    def _live(self) -> LiveNotebook:
+        live = getattr(self, "_live_notebook", None)
+        if live is None:
+            s = self.services.settings
+            live = self._live_notebook = LiveNotebook(
+                self.services.repository,
+                max_calls=getattr(s, "live_max_calls", 24),
+                cache_seconds=getattr(s, "live_cache_seconds", 120),
+                floodwait_seconds=getattr(s, "live_floodwait_seconds", 15),
+            )
+        return live
+
+    @staticmethod
+    def _merge_results(live: list, indexed: list, limit: int = 5) -> list:
+        """Live results first, but the index always keeps a share of the reply.
+
+        Without the reserve, five live hits would push out every indexed
+        result, including ones a paid embedding search just found.
+        """
+        reserved = min(2, len(indexed))
+        head = live[: limit - reserved]
+        return head + indexed[: limit - len(head)]
+
+    def _live_results(
+        self, user: dict | None, bot_user_id: int, query: str, source: str | None, tag: str | None,
+        *, with_context: bool = False, top_k: int = 5,
+    ) -> tuple[list, list[str]]:
+        """Search the user's live sources with Telegram's own search.
+
+        Returns ``(results, warnings)``. Both are empty, and no connection is
+        opened, when there is nothing live to search; and on any failure, since
+        live results are an addition to the indexed search, never a reason for
+        /search or /ask to fail.
+        """
+        if not user or not user.get("session_string"):
+            return [], []
+        live = self._live()
+        chosen = None
+        if source:
+            match = live.match_source(owner_id=bot_user_id, name=source)
+            if match is None:
+                return [], []  # --source names an indexed source; the index answers it
+            chosen = [match]
+        elif not live.list_sources(owner_id=bot_user_id):
+            return [], []
+        try:
+            client = self._user_client(user)
+
+            async def _do():
+                async with client:
+                    return await live.search(
+                        client, owner_id=bot_user_id, query=query, sources=chosen, tag=tag, top_k=top_k,
+                        context=None if with_context else 0,
+                    )
+
+            found = self._async_to_sync(_do())
+        except Exception:
+            logger.exception("Live search failed for user %s", bot_user_id)
+            return [], ["Live search failed; showing indexed results only."]
+        return [hit.to_search_result(with_context=with_context) for hit in found.hits], list(found.warnings)
+
+    def _handle_live(self, chat_id: int, bot_user_id: int, args: str) -> None:
+        user = self._connected_user(chat_id, bot_user_id)
+        if not user:
+            return
+        action, _, target = args.partition(" ")
+        action, target = action.lower(), target.strip()
+        live = self._live()
+        send = self.services.api.send_message
+
+        if action == "add" and target:
+            client = self._user_client(user)
+
+            async def _do():
+                async with client:
+                    return await resolve_entity(client, target)
+
+            try:
+                entity = self._async_to_sync(_do())
+            except Exception:
+                logger.info("Could not resolve %r for user %s", target, bot_user_id, exc_info=True)
+                send(chat_id, "Could not find that chat. Use an @username, a t.me link, or a chat you are in.")
+                return
+            info = live.add_source(owner_id=bot_user_id, entity=entity)
+            send(
+                chat_id,
+                f"Added <b>{html.escape(info.title or info.ref)}</b> as a live source. Nothing was copied: "
+                "/search and /ask now read it from Telegram.",
+            )
+            return
+
+        if action in ("remove", "rm", "delete") and target:
+            match = live.match_source(owner_id=bot_user_id, name=target)
+            if match is None:
+                send(chat_id, "That is not a live source. See /live list.")
+                return
+            live.remove_source(owner_id=bot_user_id, chat_id=match.chat_id)
+            send(chat_id, f"Removed <b>{html.escape(match.title or match.ref)}</b>. Nothing changed in Telegram.")
+            return
+
+        sources = live.list_sources(owner_id=bot_user_id)
+        lines = [f"• {html.escape(s.title or s.ref)} — {html.escape(s.ref)}" for s in sources]
+        usage = (
+            "/live add &lt;chat&gt; — read a chat live from Telegram (nothing is copied, no AI is used)\n"
+            "/live remove &lt;chat&gt; — forget it\n"
+            "/live list — show live sources"
+        )
+        if action == "list" and lines:
+            send(chat_id, "<b>Live sources</b>\n" + "\n".join(lines))
+        else:
+            head = ("<b>Live sources</b>\n" + "\n".join(lines)) if lines else "No live sources yet."
+            send(chat_id, f"{head}\n\n{usage}")
 
     def _handle_sources(self, chat_id: int, bot_user_id: int) -> None:
         ch = self.services.repository.list_channels(owner_id=bot_user_id)
