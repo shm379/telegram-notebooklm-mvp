@@ -17,6 +17,12 @@ def _int_env(name: str) -> int | None:
     return int(value)
 
 
+def _int_or(name: str, default: int) -> int:
+    """An integer setting where 0 is a real value, not \"unset\"."""
+    value = _int_env(name)
+    return default if value is None else value
+
+
 def _str_env(name: str, default: str | None = None) -> str | None:
     value = os.environ.get(name)
     if value is None or value == "":
@@ -61,6 +67,13 @@ class Settings:
     miniapp_url: str | None
     podcast_tts_model: str
     podcast_llm_model: str | None
+    # Live (Telegram-native) notebook. One question may send at most
+    # live_max_calls search requests to Telegram; identical requests are
+    # reused for live_cache_seconds; a FloodWait longer than
+    # live_floodwait_seconds ends the search with what it has.
+    live_max_calls: int = 24
+    live_cache_seconds: int = 120
+    live_floodwait_seconds: int = 15
 
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -135,6 +148,9 @@ def get_settings() -> Settings:
         # "gemini"/"elevenlabs" use the matching provider key.
         podcast_tts_model=(_str_env("PODCAST_TTS_MODEL", "edge") or "edge").lower(),
         podcast_llm_model=_str_env("PODCAST_LLM_MODEL"),
+        live_max_calls=_int_or("NOTEBOOK_LIVE_MAX_CALLS", 24),
+        live_cache_seconds=_int_or("NOTEBOOK_LIVE_CACHE_SECONDS", 120),
+        live_floodwait_seconds=_int_or("NOTEBOOK_LIVE_FLOODWAIT_SECONDS", 15),
     )
     settings.ensure_directories()
     return settings

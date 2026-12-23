@@ -303,10 +303,13 @@ async def recent_messages(client: Any, source: SourceInfo, *, limit: int = 60) -
     return hits
 
 
-def _transcript(status: str, *, text: str | None = None, result: Any = None, error: str | None = None) -> dict[str, Any]:
+def _transcript(
+    status: str, *, message: Any = None, text: str | None = None, result: Any = None, error: str | None = None
+) -> dict[str, Any]:
     return {
         "status": status,
         "text": text,
+        "message_date": _iso(getattr(message, "date", None)),
         "trial_remains_num": getattr(result, "trial_remains_num", None),
         "trial_remains_until_date": _iso(getattr(result, "trial_remains_until_date", None)),
         "error": error,
@@ -335,7 +338,7 @@ async def native_transcribe(
     if message is None:
         return _transcript("not_found")
     if getattr(message, "voice", None) is None and getattr(message, "video_note", None) is None:
-        return _transcript("not_voice")
+        return _transcript("not_voice", message=message)
 
     updates: dict[int, Any] = {}
     arrived = asyncio.Event()
@@ -351,9 +354,9 @@ async def native_transcribe(
         try:
             result = await client(functions.messages.TranscribeAudioRequest(peer=peer, msg_id=message_id))
         except errors.PremiumAccountRequiredError:
-            return _transcript("premium_required")
+            return _transcript("premium_required", message=message)
         except errors.RPCError as exc:
-            return _transcript("failed", error=getattr(exc, "message", None) or type(exc).__name__)
+            return _transcript("failed", message=message, error=getattr(exc, "message", None) or type(exc).__name__)
 
         text, pending = result.text, bool(result.pending)
         loop = asyncio.get_running_loop()
@@ -374,6 +377,6 @@ async def native_transcribe(
                 await asyncio.wait_for(arrived.wait(), remaining)
             except TimeoutError:
                 break
-        return _transcript("pending" if pending else "done", text=text, result=result)
+        return _transcript("pending" if pending else "done", message=message, text=text, result=result)
     finally:
         client.remove_event_handler(on_update, event)

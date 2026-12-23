@@ -29,9 +29,17 @@ def test_keywords_keep_hashtags():
 def test_variants_order_and_arabic_spelling():
     v = query_variants("قیمت خانه در مسقط", extra=["Al Mouj"])
     assert v[0] == "Al Mouj"
-    assert v[1] == "قیمت خانه مسقط"
     assert "قيمت" in v  # the Arabic-yeh spelling of a keyword
     assert len(v) <= 6 and len(v) == len(set(v))
+
+
+def test_first_own_variant_is_one_keyword_then_all_of_them_together():
+    # A caller that can afford one request per chat must not spend it on the
+    # query least likely to match: all keywords in one message.
+    v = query_variants("قیمت خانه در مسقط")
+    assert v[0] == "قیمت"
+    assert v[1] == "قیمت خانه مسقط"
+    assert query_variants("price of a townhouse in muscat")[:2] == ["townhouse", "price townhouse muscat"]
 
 
 def test_variants_single_keyword_has_no_joined_phrase():

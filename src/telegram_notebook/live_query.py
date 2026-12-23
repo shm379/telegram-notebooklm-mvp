@@ -96,16 +96,21 @@ def query_variants(
     """The strings actually sent to Telegram for one question, best first.
 
     Caller-supplied phrases come first (the calling model is the one that knows
-    the synonyms), then the keywords together when there are few enough for
-    Telegram to match them all in one message, then each keyword alone, longest
-    first. A keyword that can be written with Arabic code points is also sent
-    that way, because Telegram does not fold them.
+    the synonyms). Then the longest keyword alone, which is the query most
+    likely to find anything; then all the keywords together, which is the most
+    precise when few enough for one message to hold them; then the remaining
+    keywords, longest first. The order matters because a caller with many
+    chats can only afford the first one or two per chat. A keyword that can be
+    written with Arabic code points is also sent that way, because Telegram
+    does not fold them.
     """
     terms = keywords(query)
+    singles = sorted(terms, key=len, reverse=True)
     candidates: list[str] = [phrase.strip() for phrase in (extra or []) if phrase and phrase.strip()]
+    candidates.extend(singles[:1])
     if 2 <= len(terms) <= _MAX_PHRASE_TERMS:
         candidates.append(" ".join(terms))
-    for term in sorted(terms, key=len, reverse=True):
+    for term in singles:
         candidates.append(term)
         candidates.append(_arabic_spelling(term))
 
